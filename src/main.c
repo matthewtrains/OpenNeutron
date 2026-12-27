@@ -10,7 +10,7 @@
 
 int g_verbose; volatile int g_quit;
 static FILE* s_logf; static int s_headless, s_fullscreen; int g_fast, g_occluded; static u32 s_max_fields, s_shot_every; static char s_shot_dir[400];
-int cpu_setup(void); void cpu_start(u32 entry); void cpu_run(void); void cpu_dump(void); void gx_stats(void);
+int cpu_setup(void); void cpu_start(u32 entry); void cpu_run(void); void cpu_dump(void); int extract_textures(const char* disc, const char* out); void gx_stats(void);
 
 void rt_log(const char* fmt, ...) {
     va_list a; va_start(a, fmt); char b[2048]; vsnprintf(b, sizeof b, fmt, a); va_end(a);
@@ -95,7 +95,7 @@ void host_field(u32 xfb, int w, int h) {
 }
 
 int main(int argc, char** argv) {
-    const char* disc = "disc"; const char* save = "save";
+    const char* disc = "disc"; const char* save = "save"; const char* extract = NULL;
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i]; const char* v = i + 1 < argc ? argv[i + 1] : NULL;
         if (!strcmp(a, "--disc") && v) disc = argv[++i];
@@ -106,12 +106,15 @@ int main(int argc, char** argv) {
         else if (!strcmp(a, "--input") && v) { if (!input_script(argv[++i])) return 2; }
         else if (!strcmp(a, "--wav") && v) _putenv_s("JN_WAV", argv[++i]);
         else if (!strcmp(a, "--scale") && v) _putenv_s("JN_SCALE", argv[++i]);
+        else if (!strcmp(a, "--textures") && v) _putenv_s("JN_TEXTURES", argv[++i]);
+        else if (!strcmp(a, "--extract-textures") && v) extract = argv[++i];
         else if (!strcmp(a, "--fullscreen")) s_fullscreen = 1;
         else if (!strcmp(a, "--headless")) s_headless = 1;
         else if (!strcmp(a, "--fast")) g_fast = 1;
         else if (!strcmp(a, "-v")) g_verbose++;
-        else { fprintf(stderr, "usage: %s [--disc dir] [--save dir] [--log file] [--fields n] [--shots n dir] [--scale 1-8] [--fullscreen] [--input script] [--wav file] [--headless] [--fast] [-v]\n", argv[0]); return 2; }
+        else { fprintf(stderr, "usage: %s [--disc dir] [--save dir] [--log file] [--fields n] [--shots n dir] [--scale 1-8] [--textures dir] [--extract-textures dir] [--fullscreen] [--input script] [--wav file] [--headless] [--fast] [-v]\n", argv[0]); return 2; }
     }
+    if (extract) return extract_textures(disc, extract);
     if (getenv("JN_SHOTFROM")) s_shot_from = strtoul(getenv("JN_SHOTFROM"), NULL, 0);
     sample_start();
     if (getenv("JN_STATS")) s_stat_from = strtoul(getenv("JN_STATS"), NULL, 0);

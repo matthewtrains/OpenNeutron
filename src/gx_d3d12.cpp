@@ -17,7 +17,7 @@ const int FRAMES = 3, MAX_TEX = 8192, SRV_EFB = MAX_TEX, SRV_DEPTH = MAX_TEX + 1
 const UINT64 UPLOAD = 96ull << 20;
 int SCALE = 3;
 struct Frame { ComPtr<ID3D12CommandAllocator> alloc; ComPtr<ID3D12Resource> up; u8* map; UINT64 off, fence; };
-struct Texture { ComPtr<ID3D12Resource> r; int w, h, rtv; D3D12_RESOURCE_STATES st; };
+struct Texture { ComPtr<ID3D12Resource> r; int w, h, rtv; D3D12_RESOURCE_STATES st; bool sharp; };
 struct Trash { UINT64 fence; ComPtr<ID3D12Resource> r; int id, rtv; };
 ComPtr<ID3D12Device> dev; ComPtr<ID3D12CommandQueue> q; ComPtr<ID3D12GraphicsCommandList> cl; ComPtr<IDXGISwapChain3> sc; ComPtr<ID3D12Fence> fence;
 HANDLE evt; UINT64 fval = 0; Frame fr[FRAMES]; int fi = 0; HWND wnd; int bbw, bbh; bool tearing, resize_req;
@@ -25,7 +25,7 @@ ComPtr<ID3D12DescriptorHeap> srvh, smph, rtvh, dsvh; UINT srvs, smps, rtvs;
 ComPtr<ID3D12RootSignature> rs; ComPtr<ID3D12Resource> efb, depth, bb[3]; ComPtr<ID3DBlob> gvs, gps, bvs, bps;
 D3D12_RESOURCE_STATES efb_st, depth_st;
 std::unordered_map<u64, ComPtr<ID3D12PipelineState>> psos; ComPtr<ID3D12PipelineState> blit_pso;
-std::vector<Texture> tex; std::vector<int> free_ids, free_rtv; std::vector<Trash> trash; std::unordered_map<u32, int> samplers;
+std::vector<Texture> tex; std::vector<int> free_ids, free_rtv; std::vector<Trash> trash; std::unordered_map<u64, int> samplers;
 bool bound = false; u64 last_pso; int cur_blit = 0;
 enum { RTV_EFB = 0, RTV_BB = 1, RTV_CAP = 4, RTV_TEX = 5, RTV_MAX = 256 };
 
@@ -161,6 +161,8 @@ int r_init(void* hwnd) {
 void r_shutdown(void) { if (dev) { submit(); wait_idle(); } }
 void r_resize(void) { resize_req = true; }
 int r_tex_w(int id) { return tex[id].w; }
+void r_tex_set_sharp(int id) { tex[id].sharp = true; }
+int r_tex_sharp(int id) { return tex[id].sharp; }
 
 int r_tex_create(int w, int h, int levels, const u32* const* px) {
     int id = new_id(); Texture& t = tex[id]; t = {}; t.w = w; t.h = h; t.rtv = -1;
@@ -176,11 +178,12 @@ int r_tex_create(int w, int h, int levels, const u32* const* px) {
 void r_tex_free(int id) { if (id <= 0 || !tex[id].r) return; trash.push_back({fval + 1, tex[id].r, id, tex[id].rtv}); tex[id].r.Reset(); }
 
 int r_sampler(u32 m0, u32 m1, int mips) {
-    u32 key = (m0 & 0x7FFFF) | (mips ? 1u << 31 : 0); key ^= (m1 & 0xFFFF) << 13; auto it = samplers.find(key); if (it != samplers.end()) return it->second;
+    u64 key = (m0 & 0x7FFFF) | (u64)mips << 20 | (mips == 2 ? 0 : (u64)(m1 & 0xFFFF) << 32); auto it = samplers.find(key); if (it != samplers.end()) return it->second;
     int i = (int)samplers.size(); if (i >= 256) return 0;
     static const D3D12_TEXTURE_ADDRESS_MODE w[4] = {D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_MIRROR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP};
     D3D12_SAMPLER_DESC d = {}; int mag = m0 >> 4 & 1, mn = m0 >> 5 & 7; d.Filter = (D3D12_FILTER)(((mn & 4) ? 0x10 : 0) | (mag ? 4 : 0) | ((mn & 3) == 2 ? 1 : 0)); if (mips && (mn & 4) && mag) { d.Filter = D3D12_FILTER_ANISOTROPIC; d.MaxAnisotropy = 8; }
     d.AddressU = w[m0 & 3]; d.AddressV = w[m0 >> 2 & 3]; d.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP; d.MipLODBias = (float)(s8)(m0 >> 9 & 255) / 32.0f; d.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS; d.MinLOD = mips ? (m1 & 255) / 16.0f : 0; d.MaxLOD = mips ? (m1 >> 8 & 255) / 16.0f : 0;
+    if (mips == 2) { d.MipLODBias = 0; d.MinLOD = 0; d.MaxLOD = 16; if (mag) { d.Filter = D3D12_FILTER_ANISOTROPIC; d.MaxAnisotropy = 8; } }
     dev->CreateSampler(&d, cpu(smph.Get(), i, smps)); samplers[key] = i; return i;
 }
 
@@ -246,10 +249,10 @@ void r_present(int id, float aspect) {
     bound = false; barrier(bb[i].Get(), st, D3D12_RESOURCE_STATE_PRESENT); submit(); { int iv = g_fast ? 0 : r_vsync_interval(); HRESULT pr = sc->Present(iv, 0); g_occluded = pr == DXGI_STATUS_OCCLUDED; ck(pr, "present"); } begin();
 }
 void r_capture(int id, const char* path) {
-    if (id <= 0 || !tex[id].r) return; const int W = 640, H = 480, P = 2560; static ComPtr<ID3D12Resource> rt, rb; static D3D12_RESOURCE_STATES st;
+    if (id <= 0 || !tex[id].r) return; static const int M = getenv("JN_SHOTSCALE") ? atoi(getenv("JN_SHOTSCALE")) : 1, K = M < 1 || M > 4 ? 1 : M; const int W = 640 * K, H = 480 * K, P = W * 4; static ComPtr<ID3D12Resource> rt, rb; static D3D12_RESOURCE_STATES st;
     if (!rt) { D3D12_CLEAR_VALUE cv = {DXGI_FORMAT_R8G8B8A8_UNORM, {0, 0, 0, 0}}; rt = make(D3D12_HEAP_TYPE_DEFAULT, img(W, H, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET), st = D3D12_RESOURCE_STATE_RENDER_TARGET, &cv); rb = make(D3D12_HEAP_TYPE_READBACK, buf(P * H), D3D12_RESOURCE_STATE_COPY_DEST); dev->CreateRenderTargetView(rt.Get(), nullptr, cpu(rtvh.Get(), RTV_CAP, rtvs)); }
     barrier(rt.Get(), st, D3D12_RESOURCE_STATE_RENDER_TARGET); target(cpu(rtvh.Get(), RTV_CAP, rtvs), 0, 0, W, H); blit(id, 0, 0, 0, 1, 1); barrier(rt.Get(), st, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    D3D12_TEXTURE_COPY_LOCATION s = {rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, d = {rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}; d.PlacedFootprint = {0, {DXGI_FORMAT_R8G8B8A8_UNORM, W, H, 1, P}}; cl->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+    D3D12_TEXTURE_COPY_LOCATION s = {rt.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, d = {rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}; d.PlacedFootprint = {0, {DXGI_FORMAT_R8G8B8A8_UNORM, (UINT)W, (UINT)H, 1, (UINT)P}}; cl->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
     submit(); wait_idle(); u8* m; if (SUCCEEDED(rb->Map(0, nullptr, (void**)&m))) { write_png(path, m, P, W, H); rb->Unmap(0, nullptr); } begin();
 }
 }

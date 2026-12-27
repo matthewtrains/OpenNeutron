@@ -1,6 +1,8 @@
 // Texture decoding and caching. Copies made from the framebuffer stay on the GPU and are
 // matched by address while the guest memory underneath them is unchanged.
 #include "gx_internal.h"
+#include <windows.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 typedef struct { u32 addr, bytes, key; u64 hash, tlhash; int id, w, h, levels; u32 frame, gen; } Tex;
@@ -18,7 +20,10 @@ static u64 hash(const u8* p, u32 n) {
     for (; i + 8 <= n; i += 8) { u64 v; memcpy(&v, p + i, 8); h = (h ^ v) * 0xFF51AFD7ED558CCDull; h ^= h >> 32; }
     return h;
 }
-void tex_new_frame(void) { s_frame++; s_gen++; }
+void tex_new_frame(void) {
+    s_frame++; s_gen++;
+    if (s_frame % 64 == 0) for (int i = 0; i < NTEX; i++) if (s_tex[i].bytes && s_frame - s_tex[i].frame > 1800 && r_tex_sharp(s_tex[i].id)) { r_tex_free(s_tex[i].id); s_tex[i] = (Tex){0}; }
+}
 void tex_invalidate(void) { s_gen++; }
 void tex_load_tlut(u32 a, u32 t, u32 n) { t += 0x80000; if (ram_ok(a, n) && t + n <= sizeof s_tmem) memcpy(s_tmem + t, ram_ptr(a), n); s_gen++; }
 
@@ -90,6 +95,52 @@ int tex_find_valid_copy(u32 addr) {
     return -1;
 }
 
+// Sharper copies of the game's textures, made from the player's disc. A texture is known by its size and decoded
+// pixels: <16 hex digits>.tex holds "ONTX", width, height, level count, then every level as RGBA.
+// JN_TEXDUMP=dir writes the game's own textures in the same format.
+static const char *s_pack, *s_dump; static u64* s_have; static int s_nhave;
+static int by_value(const void* a, const void* b) { u64 x = *(const u64*)a, y = *(const u64*)b; return x < y ? -1 : x > y; }
+static void list_pack(void) {      // what there is, so that nothing is looked up on disk in vain
+    char p[600]; snprintf(p, sizeof p, "%s/*.tex", s_pack); WIN32_FIND_DATAA d; HANDLE h = FindFirstFileA(p, &d); int cap = 0;
+    if (h == INVALID_HANDLE_VALUE) { rt_log("textures: none in %s", s_pack); s_pack = NULL; return; }
+    do {
+        if (s_nhave == cap) { u64* n = realloc(s_have, (size_t)(cap = cap ? cap * 2 : 1024) * 8); if (!n) break; s_have = n; }
+        s_have[s_nhave++] = strtoull(d.cFileName, NULL, 16);
+    } while (FindNextFileA(h, &d));
+    FindClose(h); qsort(s_have, s_nhave, 8, by_value); rt_log("textures: %d sharper ones", s_nhave);
+}
+void tex_init(void) { s_pack = getenv("JN_TEXTURES"); s_dump = getenv("JN_TEXDUMP"); if (s_pack && !*s_pack) s_pack = NULL; if (s_dump && !*s_dump) s_dump = NULL; if (s_pack) list_pack(); }
+static u64 picture_hash(const u32* px, int w, int h) { return hash((const u8*)px, (u32)w * h * 4) ^ ((u64)w << 16 | (u64)h); }
+static void dump_picture(u64 id, const u32* px, int w, int h) {
+    char p[600]; snprintf(p, sizeof p, "%s/%016llx.tex", s_dump, (unsigned long long)id);
+    FILE* f = fopen(p, "rb"); if (f) { fclose(f); return; }
+    if (!(f = fopen(p, "wb"))) return;
+    u32 hd[4] = {0x58544E4F, (u32)w, (u32)h, 1}; fwrite(hd, 4, 4, f); fwrite(px, 4, (size_t)w * h, f); fclose(f);
+}
+static int load_sharper(u64 id, int w, int h) {   // -> texture, or 0 when there is no usable copy
+    if (!bsearch(&id, s_have, s_nhave, 8, by_value)) return 0;
+    char p[600]; snprintf(p, sizeof p, "%s/%016llx.tex", s_pack, (unsigned long long)id);
+    FILE* f = fopen(p, "rb"); if (!f) return 0;
+    u32 hd[4]; int r = 0;
+    if (fread(hd, 4, 4, f) == 4 && hd[0] == 0x58544E4F && hd[1] >= (u32)w && hd[1] <= 8192 && hd[2] >= (u32)h && hd[2] <= 8192 && hd[3] >= 1 && hd[3] <= 14) {
+        size_t n = 0; for (u32 i = 0; i < hd[3]; i++) n += (size_t)(hd[1] >> i ? hd[1] >> i : 1) * (hd[2] >> i ? hd[2] >> i : 1);
+        u32* d = malloc(n * 4); const u32* lv[14];
+        if (d && fread(d, 4, n, f) == n) {
+            n = 0; for (u32 i = 0; i < hd[3]; i++) { lv[i] = d + n; n += (size_t)(hd[1] >> i ? hd[1] >> i : 1) * (hd[2] >> i ? hd[2] >> i : 1); }
+            r = r_tex_create((int)hd[1], (int)hd[2], (int)hd[3], lv); if (r) r_tex_set_sharp(r);
+        }
+        free(d);
+    }
+    fclose(f); return r;
+}
+
+// Writes a texture stored in the game's files the way tex_bind would know it
+void tex_export(const char* dir, const u8* raw, int w, int h, int f, const u8* tl, int tf) {
+    u32* px = malloc((size_t)w * h * 4); if (!px) return;
+    if (f < 0) memcpy(px, raw, (size_t)w * h * 4); else decode(raw, w, h, f, tl, tf, px);
+    s_dump = dir; dump_picture(picture_hash(px, w, h), px, w, h); s_dump = NULL; free(px);
+}
+
 int tex_bind(u32 addr, int w, int h, int f, u32 tlo, int tf, int levels) {
     addr &= 0x01FFFFFF;
     for (int i = 0; i < s_ncopy; i++) {
@@ -116,7 +167,10 @@ int tex_bind(u32 addr, int w, int h, int f, u32 tlo, int tf, int levels) {
     t = vic; if (t->bytes) r_tex_free(t->id);
     u32* px[12]; const u8* s = ram_ptr(addr);
     for (int i = 0, a = w, b = h; i < levels; i++) { px[i] = malloc((size_t)a * b * 4); decode(s, a, b, f, tl, tf, px[i]); s += tex_size(a, b, f); a = a > 1 ? a / 2 : 1; b = b > 1 ? b / 2 : 1; }
-    *t = (Tex){addr, bytes, key, hh, th, r_tex_create(w, h, levels, (const u32* const*)px), w, h, levels, s_frame, s_gen};
+    int id = 0;
+    if (s_pack || s_dump) { u64 ph = picture_hash(px[0], w, h); if (s_dump) dump_picture(ph, px[0], w, h); if (s_pack) id = load_sharper(ph, w, h); }
+    if (!id) id = r_tex_create(w, h, levels, (const u32* const*)px);
+    *t = (Tex){addr, bytes, key, hh, th, id, w, h, levels, s_frame, s_gen};
     for (int i = 0; i < levels; i++) free(px[i]);
     return t->id;
 }

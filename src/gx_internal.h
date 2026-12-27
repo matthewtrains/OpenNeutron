@@ -40,7 +40,10 @@ void r_resize(void);
 void r_draw(const GxVertex* v, u32 nv, const u16* idx, u32 ni, const GxDrawState* st, const GxPixelConst* pc);
 int r_tex_create(int w, int h, int levels, const u32* const* px);
 void r_tex_free(int id);
-int r_sampler(u32 mode0, u32 mode1, int mips);
+void r_tex_set_sharp(int id);   // a replacement: it has smaller levels of its own
+int r_tex_sharp(int id);
+void tex_init(void);
+int r_sampler(u32 mode0, u32 mode1, int mips);     // mips: 0 none, 1 as the game says, 2 all of a replacement's
 int r_efb_copy(int x, int y, int w, int h, int half, int mode, int reuse);
 void r_blit(int id, int x, int y, int w, int h);     // copy a texture into the frame buffer
 void r_clear(int x, int y, int w, int h, int color, int alpha, int depth, const float rgba[4], float z);

@@ -24,3 +24,6 @@
 /build/
 /dist/
 .vs/
+
+# Pictures that show the game
+/mockups/

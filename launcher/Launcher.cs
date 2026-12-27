@@ -1,5 +1,6 @@
 // OpenNeutron launcher: pick a game, supply your own disc image, build it, set options, play.
-// Games come from games.txt, so adding one needs no code. Nothing is downloaded.
+// Games come from games.txt, so adding one needs no code. The only thing it downloads is the
+// upscaler for sharper textures, after asking.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -102,6 +103,7 @@ class Launcher : Window
         var l = new Launcher();
         if (a.Length == 1 && a[0] == "--check") { File.WriteAllText(Path.Combine(Home, "check.txt"), l.Report()); return 0; }
         if (a.Length == 3 && a[0] == "--import") { var g = l.games.First(x => x.Id == a[1]); string e = Extract(a[2], g); File.WriteAllText(Path.Combine(Home, "import.txt"), e ?? "ok"); return e == null ? 0 : 1; }
+        if (a.Length == 2 && a[0] == "--upscale") { var g = l.games.First(x => x.Id == a[1]); string e = MakeTextures(g, (t, v) => { }, p => { }); File.WriteAllText(Path.Combine(Home, "upscale.txt"), e ?? "ok"); return e == null ? 0 : 1; }
         if (a.Length == 2 && a[0] == "--icon") { var c = new Border { Width = 256, Height = 256, CornerRadius = new CornerRadius(48), Background = Side, Child = new Viewbox { Child = Atom(), Margin = new Thickness(22) } }; c.Measure(new Size(256, 256)); c.Arrange(new Rect(0, 0, 256, 256)); c.UpdateLayout(); var r = new RenderTargetBitmap(256, 256, 96, 96, PixelFormats.Pbgra32); r.Render(c); var en = new PngBitmapEncoder(); en.Frames.Add(BitmapFrame.Create(r)); using (var f = File.Create(a[1])) en.Save(f); return 0; }
         if (a.Length >= 2 && a[0] == "--picture")   // draw the window to a PNG without showing it (for checking the layout)
         {
@@ -145,7 +147,7 @@ class Launcher : Window
             c.GotKeyboardFocus += (s, e) => { if (gg != cur) c.BorderBrush = Text2; }; c.LostKeyboardFocus += (s, e) => { if (gg != cur) c.BorderBrush = Brushes.Transparent; };
             g.Card = c; list.Children.Add(c); Paint(g);
         }
-        Closing += (s, e) => { if (building != null && MessageBox.Show(this, "The game is still being built. Stop and close?", "OpenNeutron", MessageBoxButton.YesNo) != MessageBoxResult.Yes) { e.Cancel = true; return; } if (building != null) try { Process.Start(new ProcessStartInfo("taskkill", "/T /F /PID " + building.Id) { UseShellExecute = false, CreateNoWindow = true }); } catch { } if (WindowState == WindowState.Normal) Set("window", string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:0},{1:0},{2:0},{3:0}", Left, Top, Width, Height)); };
+        Closing += (s, e) => { if (busy && building != null && MessageBox.Show(this, "OpenNeutron is still working. Stop and close?", "OpenNeutron", MessageBoxButton.YesNo) != MessageBoxResult.Yes) { e.Cancel = true; return; } if (building != null) try { Process.Start(new ProcessStartInfo("taskkill", "/T /F /PID " + building.Id) { UseShellExecute = false, CreateNoWindow = true }); } catch { } if (WindowState == WindowState.Normal) Set("window", string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:0},{1:0},{2:0},{3:0}", Left, Top, Width, Height)); };
         Select(games.FirstOrDefault(g => g.Id == Get("last", "")) ?? games[0]);
     }
 
@@ -216,16 +218,18 @@ class Launcher : Window
         form = new StackPanel(); form.Children.Add(T("Settings", 28, Text1, FontWeights.Bold, 0)); form.Children.Add(T("Picture", 17, Text1, FontWeights.SemiBold, 22));
         Choice("Sharpness", g.Id + ".scale", "4", new[] { "1", "2", "3", "4", "6" }, new[] { "Original", "1080p", "1440p", "4K", "4K, extra smooth" });
         Choice("Window", g.Id + ".full", "0", new[] { "0", "1" }, new[] { "As I left it", "Full screen" });
+        Choice("Textures", g.Id + ".textures", "0", new[] { "0", "1" }, new[] { "Original", "Upscaled" }, v => { if (v == "1" && !Textures.Ready(GameDir(g))) Upscale(g); });
+        form.Children.Add(T(Textures.Ready(GameDir(g)) ? "Upscaled textures are ready. The choice applies the next time you play." : "Upscaled makes sharper textures from your own disc. That takes a few minutes, once.", 13, Text2, FontWeights.Normal, 4));
         form.Children.Add(T("Controls", 17, Text1, FontWeights.SemiBold, 26));
         form.Children.Add(T("Xbox and PlayStation controllers work as soon as they are connected, including during play.", 14, Text2, FontWeights.Normal, 8));
         form.Children.Add(T("Keyboard: move with WASD or the arrows, Space to jump (A), Z, C and V for the other buttons, Q and E for the triggers, I J K L for the camera, Enter for Start, F11 for full screen.", 14, Text2, FontWeights.Normal, 6));
         return form;
     }
-    void Choice(string label, string key, string def, string[] vals, string[] names)
+    void Choice(string label, string key, string def, string[] vals, string[] names, Action<string> chosen = null)
     {
         var row = new DockPanel { Margin = new Thickness(0, 12, 0, 0) }; var l = T(label, 14, Text2, FontWeights.Normal, 0); l.Width = 96; l.VerticalAlignment = VerticalAlignment.Center; row.Children.Add(l); var wp = new WrapPanel(); row.Children.Add(wp); var all = new List<Button>();
         Action paint = () => { for (int i = 0; i < all.Count; i++) { bool on = Get(key, def) == vals[i]; all[i].Background = on ? Panel : Brushes.Transparent; all[i].BorderBrush = on ? Accent : Line; } };
-        for (int i = 0; i < vals.Length; i++) { var b = Btn(names[i], false); b.FontWeight = FontWeights.Normal; b.Padding = new Thickness(13, 6, 13, 7); b.Margin = new Thickness(0, 0, 8, 6); var v = vals[i]; b.Click += (s, e) => { Set(key, v); paint(); }; all.Add(b); wp.Children.Add(b); }
+        for (int i = 0; i < vals.Length; i++) { var b = Btn(names[i], false); b.FontWeight = FontWeights.Normal; b.Padding = new Thickness(13, 6, 13, 7); b.Margin = new Thickness(0, 0, 8, 6); var v = vals[i]; b.Click += (s, e) => { if (busy) return; Set(key, v); paint(); if (chosen != null) chosen(v); }; all.Add(b); wp.Children.Add(b); }
         paint(); form.Children.Add(row);
     }
     void Refresh(string msg)
@@ -282,8 +286,28 @@ class Launcher : Window
         catch (Exception x) { fail = x.Message; }
         building = null; busy = false; Select(g); if (code != 0) Refresh(fail != "" ? fail : "The build stopped. Details are in " + log + ".");
     }
+    async void Upscale(Game g)
+    {
+        string no = !HasExe(g) || Built(g) != Version ? "Build the game first, then choose Upscaled again." : running != null ? "Close the game first, then choose Upscaled again." : null;
+        if (no == null && MessageBox.Show(this, "Make sharper textures from your disc now?\n\nThis takes a few minutes, keeps your graphics card busy and needs about 3 GB of space while it works (about 1 GB afterwards). The first time, it downloads the free upscaler Real-ESRGAN (43 MB) from GitHub.", "OpenNeutron", MessageBoxButton.YesNo) != MessageBoxResult.Yes) no = "";
+        if (no != null) { Set(g.Id + ".textures", "0"); Select(g); if (no != "") Refresh(no); return; }
+        busy = true; Refresh("Preparing the upscaler…"); play.Content = "Working…";
+        string e = await Task.Run(() => MakeTextures(g, (t, v) => Dispatcher.BeginInvoke((Action)(() => { if (!busy) return; status.Text = t + (v >= 0 ? string.Format("  {0:0}%", v * 100) : ""); bar.IsIndeterminate = v < 0; bar.Maximum = 1; if (v >= 0) bar.Value = v; })), p => building = p));
+        building = null; busy = false; if (e != null) Set(g.Id + ".textures", "0"); Select(g); Refresh(e ?? "Upscaled textures are ready.");
+    }
+    static string MakeTextures(Game g, Action<string, double> say, Action<Process> started)
+    {
+        try
+        {
+            string tool = Path.Combine(Home, "upscaler"), last = "";
+            var p = Process.Start(new ProcessStartInfo("powershell.exe", string.Format("-NoProfile -ExecutionPolicy Bypass -File \"{0}\" -Dir \"{1}\"", Path.Combine(Root, "scripts", "get-upscaler.ps1"), tool)) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
+            started(p); last = p.StandardOutput.ReadToEnd().Trim(); p.WaitForExit(); started(null); if (p.ExitCode != 0) return last.Replace("ERROR: ", "");
+            new Textures(GameDir(g), ExePath(g), DiscDir(g), tool, say, started).Make(); return null;
+        }
+        catch (Exception x) { while (x is AggregateException) x = x.InnerException; return x.Message; }
+    }
     Process building;
-    string Args(Game g) { return string.Format("--disc \"{0}\" --save \"{1}\" --log \"{2}\" --scale {3}{4}", DiscDir(g), Path.Combine(GameDir(g), "save"), Path.Combine(GameDir(g), "game.log"), Get(g.Id + ".scale", "4"), Get(g.Id + ".full", "0") == "1" ? " --fullscreen" : ""); }
+    string Args(Game g) { return string.Format("--disc \"{0}\" --save \"{1}\" --log \"{2}\" --scale {3}{4}", DiscDir(g), Path.Combine(GameDir(g), "save"), Path.Combine(GameDir(g), "game.log"), Get(g.Id + ".scale", "4"), Get(g.Id + ".full", "0") == "1" ? " --fullscreen" : "") + (Get(g.Id + ".textures", "0") == "1" && Textures.Ready(GameDir(g)) ? " --textures \"" + Textures.Dir(GameDir(g)) + "\"" : ""); }
     void Play()
     {
         var g = cur;

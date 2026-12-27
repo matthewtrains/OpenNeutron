@@ -66,7 +66,7 @@ static void build_pixel(GxPixelConst* p) {
         int w = (i0 & 1023) + 1, h = (i0 >> 10 & 1023) + 1, minf = m0 >> 5 & 7, lv = 1;
         if (minf & 3) { lv = (int)((m1 >> 8 & 255) + 15) / 16 + 1; int mx = 1; while ((w >> mx) || (h >> mx)) mx++; if (lv > mx) lv = mx; }
         p->tex[i][0] = tex_bind((i3 & 0xFFFFFF) << 5, w, h, i0 >> 20 & 15, (tl & 1023) << 9, tl >> 10 & 3, lv);
-        p->tex[i][1] = r_sampler(m0, m1, lv > 1);
+        p->tex[i][1] = r_sampler(m0, m1, r_tex_sharp(p->tex[i][0]) ? 2 : lv > 1);
         p->tex[i][2] = w; p->tex[i][3] = h;
     }
     p->misc[0] = nst; p->misc[1] = nind; p->misc[2] = s_noacmp ? 0x3F0000 : s_bp[0xF3]; p->misc[3] = s_bp[0x42];
@@ -457,7 +457,7 @@ u32 gx_run(const u8* d, u32 len) { u64 t = __rdtsc(); if (s_px1) poke_flush(); u
 
 // ---- host interface ------------------------------------------------------------------------------
 static int s_shown = -1;
-int gx_init(void* hwnd) { s_cullmap = getenv("JN_CULL"); s_noacmp = getenv("JN_NOACMP") != NULL;
+int gx_init(void* hwnd) { tex_init(); s_cullmap = getenv("JN_CULL"); s_noacmp = getenv("JN_NOACMP") != NULL;
     s_v = malloc(MAXV * sizeof *s_v); s_i = malloc(MAXV * 6);
     for (int i = 0; i < 4; i++) { s_bp[0xF6 + i * 2] = 4; s_bp[0xF7 + i * 2] = 14; }
     return r_init(hwnd);

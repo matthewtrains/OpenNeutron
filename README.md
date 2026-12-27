@@ -24,6 +24,9 @@ Needed: Windows 10 or 11 (64-bit), a processor with AVX2, a graphics card with D
 Xbox (XInput) and PlayStation (DualShock 4, DualSense) controllers work, as does the keyboard; the keys are listed under Settings.
 Discs, built games, saves and settings are in `%USERPROFILE%\OpenNeutron` (about 2.5 GB for a game).
 
+Settings > Textures > Upscaled makes sharper textures from your own disc and switches them on; Original switches them off.
+It downloads the free upscaler Real-ESRGAN (43 MB) the first time, needs a graphics card with Vulkan, and takes a few minutes.
+
 See [known limitations](docs/LIMITATIONS.md).
 
 ## Layout
@@ -34,6 +37,8 @@ See [known limitations](docs/LIMITATIONS.md).
 | `src/cpu_host.c`, `recomp_cpu.h` | Runs the recompiled code; fast arithmetic and memory access |
 | `src/hw.c`, `exi.c`, `disc.c`, `dsp.c` | The console hardware that the game's own system code talks to |
 | `src/gx*.c`, `gx_d3d12.cpp` | Graphics: command parsing, geometry, Direct3D 12 |
+| `src/gx_texture.c`, `extract.c` | Textures: decoding, sharper replacements, reading them all from the disc |
+| `launcher/Textures.cs` | Makes the upscaled textures |
 | `src/ax.c`, `audio.c` | Sound mixing and output |
 | `src/input.c`, `hidpad.c` | Keyboard and controllers |
 | `games/<game>/game.h` | What is specific to one game |
@@ -47,6 +52,7 @@ See [known limitations](docs/LIMITATIONS.md).
 [DolRecomp](https://github.com/ExpansionPak/DolRecomp) (GPL-3.0) translates the game's program. One change is applied to it:
 `patches/dolrecomp-cache-ops.patch` lets cache maintenance instructions, which do nothing on a PC, continue instead of
 returning to the dispatcher. [nodtool](https://github.com/encounter/nod) (MIT or Apache-2.0) reads disc images.
+[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD) enlarges textures; it is downloaded only if you choose that.
 
 This project is GPL-3.0, see `LICENSE`. A built game contains code translated from your disc, so do not share it.
 

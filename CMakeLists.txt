@@ -23,7 +23,7 @@ set(SRC src/main.c src/sample.c src/window.c src/cpu_host.c src/hw.c src/exi.c s
 if(STUB_GX)
   list(APPEND SRC src/gx_stub.c)
 else()
-  list(APPEND SRC src/gx.c src/gx_texture.c src/gx_d3d12.cpp)
+  list(APPEND SRC src/gx.c src/gx_texture.c src/extract.c src/gx_d3d12.cpp)
 endif()
 if(STUB_AUDIO)
   list(APPEND SRC src/ax_stub.c)
