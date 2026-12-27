@@ -12,7 +12,7 @@ foreach ($f in (& git -C $root ls-files)) {
 & "$PSScriptRoot\build-launcher.ps1" -OutDir $temp
 Copy-Item (& "$PSScriptRoot\get-nodtool.ps1") "$temp\nodtool.exe"
 $dr = & "$PSScriptRoot\get-dolrecomp.ps1"
-& robocopy $dr "$temp\external\DolRecomp" /E /XD .git tests benchmarks assets /XF .git /NFL /NDL /NJH /NJS | Out-Null
+& robocopy $dr "$temp\external\DolRecomp" /E /XD .git /XF .git /NFL /NDL /NJH /NJS | Out-Null
 if ($LASTEXITCODE -ge 8) { throw 'DolRecomp could not be copied.' }
 $bad = Get-ChildItem -Recurse -File $temp | Where-Object { $_.Extension -match '^\.(iso|gcm|rvz|wia|ciso|gcz|wbfs|dol|rel|dgc|ngc|pak|bnr|raw)$' -or $_.Length -gt 20MB }
 if ($bad) { throw "These do not belong in a release: $($bad.FullName -join ', ')" }
