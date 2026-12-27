@@ -1,0 +1,15 @@
+diff --git a/src/backend/emitter.c b/src/backend/emitter.c
+index 45c3286..75d2570 100644
+--- a/src/backend/emitter.c
++++ b/src/backend/emitter.c
+@@ -1611,9 +1611,7 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+     case PPC_OP_DCBF:
+     case PPC_OP_DCBI:
+     case PPC_OP_ICBI:
+-        fprintf(out, "    ppc_fallback_instruction(ctx, 0x%08Xu, 0x%08Xu);\n",
+-                inst->raw, inst->address);
+-        fprintf(out, "    return;\n");
++        fprintf(out, "    /* no effect: host memory is coherent */\n");
+         break;
+ 
+     case PPC_OP_DCBTST:

@@ -1,0 +1,47 @@
+# Builds the launcher, a portable zip and an installer. No game files are involved: players build the games from their own discs.
+# A tag such as v0.1.0, the same as in version.txt, also makes a GitHub release.
+name: Windows
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['docs/**', '*.md']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check that the tag is the version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: test "$GITHUB_REF_NAME" = "v$(tr -d '\r\n' < version.txt)"
+      - name: Test arithmetic and controllers
+        shell: pwsh
+        run: scripts/test.ps1 -OutDir "$env:RUNNER_TEMP/tests"
+      - name: Make the portable zip
+        shell: pwsh
+        run: scripts/release.ps1 -OutDir "$env:RUNNER_TEMP/release"
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          $version = (Get-Content version.txt -Raw).Trim()
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/release/*.zip" dist
+          & $iscc "/DAppVersion=$version" "/DFiles=$env:RUNNER_TEMP\release\files" "/O$PWD\dist" installer\OpenNeutron.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenNeutron-Windows
+          path: dist/*
+      - name: Make the release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "OpenNeutron ${GITHUB_REF_NAME#v}" --generate-notes

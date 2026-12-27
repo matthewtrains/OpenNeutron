@@ -1,0 +1,26 @@
+# The player's own discs and everything made from them never go into the repository
+*.iso
+*.gcm
+*.rvz
+*.wia
+*.ciso
+*.gcz
+*.wbfs
+*.dol
+*.rel
+*.raw
+*.wav
+/generated/
+
+# Fetched by scripts/
+/external/
+/nodtool.exe
+
+# Built
+*.exe
+*.pdb
+*.obj
+*.log
+/build/
+/dist/
+.vs/

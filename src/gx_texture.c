@@ -1,0 +1,122 @@
+// Texture decoding and caching. Copies made from the framebuffer stay on the GPU and are
+// matched by address while the guest memory underneath them is unchanged.
+#include "gx_internal.h"
+#include <stdlib.h>
+
+typedef struct { u32 addr, bytes, key; u64 hash, tlhash; int id, w, h, levels; u32 frame, gen; } Tex;
+typedef struct { u32 addr, bytes; u64 hash; int id; u32 frame, gen; } Copy;
+#define NTEX 2048
+#define NCOPY 96
+static Tex s_tex[NTEX]; static Copy s_copy[NCOPY]; static int s_ncopy;
+static u8 s_tmem[0x100000]; static u32 s_frame = 1, s_gen = 1;
+static const u8 BW[16] = {8, 8, 8, 4, 4, 4, 4, 8, 8, 8, 4, 8, 8, 8, 8, 8}, BH[16] = {8, 4, 4, 4, 4, 4, 4, 4, 8, 4, 4, 4, 4, 4, 8, 4};
+static const u8 BB[16] = {32, 32, 32, 32, 32, 32, 64, 32, 32, 32, 32, 32, 32, 32, 32, 32};
+
+u32 tex_size(int w, int h, int f) { return (u32)((w + BW[f] - 1) / BW[f]) * ((h + BH[f] - 1) / BH[f]) * BB[f]; }
+static u64 hash(const u8* p, u32 n) {
+    u64 h = 0x9E3779B97F4A7C15ull ^ n; u32 i = 0;
+    for (; i + 8 <= n; i += 8) { u64 v; memcpy(&v, p + i, 8); h = (h ^ v) * 0xFF51AFD7ED558CCDull; h ^= h >> 32; }
+    return h;
+}
+void tex_new_frame(void) { s_frame++; s_gen++; }
+void tex_invalidate(void) { s_gen++; }
+void tex_load_tlut(u32 a, u32 t, u32 n) { t += 0x80000; if (ram_ok(a, n) && t + n <= sizeof s_tmem) memcpy(s_tmem + t, ram_ptr(a), n); s_gen++; }
+
+static u32 c565(u32 v) { u32 r = v >> 11, g = v >> 5 & 63, b = v & 31; return (r << 3 | r >> 2) | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2) << 16 | 0xFF000000u; }
+static u32 c5a3(u32 v) {
+    if (v & 0x8000) { u32 r = v >> 10 & 31, g = v >> 5 & 31, b = v & 31; return (r << 3 | r >> 2) | (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2) << 16 | 0xFF000000u; }
+    u32 a = v >> 12 & 7; return (v >> 8 & 15) * 17 | (v >> 4 & 15) * 17 << 8 | (v & 15) * 17 << 16 | (a << 5 | a << 2 | a >> 1) << 24;
+}
+static u32 pal(const u8* tl, u32 i, int f) {
+    u32 v = read_be16(tl + i * 2);
+    return f == 0 ? (v & 255) * 0x010101u | (v >> 8) << 24 : f == 1 ? c565(v) : c5a3(v);
+}
+static void cmpr(const u8* s, u32 o[16]) {
+    u32 a = read_be16(s), b = read_be16(s + 2), c[4], bits = read_be32(s + 4); c[0] = c565(a); c[1] = c565(b); c[2] = c[3] = 0;
+    for (int i = 0; i < 3; i++) {
+        u32 x = c[0] >> (i * 8) & 255, y = c[1] >> (i * 8) & 255;
+        if (a > b) { c[2] |= ((x * 5 + y * 3) >> 3) << (i * 8); c[3] |= ((x * 3 + y * 5) >> 3) << (i * 8); }
+        else { c[2] |= ((x + y) >> 1) << (i * 8); c[3] |= ((x + y) >> 1) << (i * 8); }
+    }
+    c[2] |= 0xFF000000u; if (a > b) c[3] |= 0xFF000000u;
+    for (int i = 0; i < 16; i++) o[i] = c[bits >> (30 - i * 2) & 3];
+}
+static void decode(const u8* s, int w, int h, int f, const u8* tl, int tf, u32* o) {
+    int bw = BW[f], bh = BH[f];
+    for (int by = 0; by < h; by += bh) for (int bx = 0; bx < w; bx += bw, s += BB[f]) {
+        u32 blk[64];
+        switch (f) {
+        case 0: for (int i = 0; i < 64; i++) blk[i] = (s[i >> 1] >> ((i & 1) ? 0 : 4) & 15) * 0x11111111u; break;
+        case 1: for (int i = 0; i < 32; i++) blk[i] = s[i] * 0x01010101u; break;
+        case 2: for (int i = 0; i < 32; i++) blk[i] = (s[i] & 15) * 0x111111u | (u32)(s[i] >> 4) * 17 << 24; break;
+        case 3: for (int i = 0; i < 16; i++) blk[i] = s[i * 2 + 1] * 0x010101u | (u32)s[i * 2] << 24; break;
+        case 4: for (int i = 0; i < 16; i++) blk[i] = c565(read_be16(s + i * 2)); break;
+        case 5: for (int i = 0; i < 16; i++) blk[i] = c5a3(read_be16(s + i * 2)); break;
+        case 6: for (int i = 0; i < 16; i++) blk[i] = s[i * 2 + 1] | s[32 + i * 2] << 8 | s[33 + i * 2] << 16 | (u32)s[i * 2] << 24; break;
+        case 8: for (int i = 0; i < 64; i++) blk[i] = pal(tl, s[i >> 1] >> ((i & 1) ? 0 : 4) & 15, tf); break;
+        case 9: for (int i = 0; i < 32; i++) blk[i] = pal(tl, s[i], tf); break;
+        case 10: for (int i = 0; i < 16; i++) blk[i] = pal(tl, read_be16(s + i * 2) & 0x3FFF, tf); break;
+        case 14: for (int q = 0; q < 4; q++) { u32 t[16]; cmpr(s + q * 8, t); for (int i = 0; i < 16; i++) blk[((q >> 1) * 4 + (i >> 2)) * 8 + (q & 1) * 4 + (i & 3)] = t[i]; } break;
+        default: memset(blk, 0xFF, sizeof blk);
+        }
+        for (int y = 0; y < bh && by + y < h; y++) for (int x = 0; x < bw && bx + x < w; x++) o[(by + y) * w + bx + x] = blk[y * bw + x];
+    }
+}
+
+void tex_register_copy(u32 addr, u32 bytes, int id) {
+    int k = -1; u32 oldest = ~0u; int ok = 0;
+    addr &= 0x01FFFFFF;
+    for (int i = 0; i < s_ncopy; i++) if (s_copy[i].addr == addr) k = i;
+    if (k < 0 && s_ncopy < NCOPY) k = s_ncopy++;
+    if (k < 0) for (int i = 0; i < NCOPY; i++) if (s_copy[i].frame < oldest) { oldest = s_copy[i].frame; k = i; }
+    Copy* c = &s_copy[k];
+    if (c->bytes && c->id != id) r_tex_free(c->id);
+    ok = ram_ok(addr, bytes);
+    *c = (Copy){addr, bytes, ok ? hash(ram_ptr(addr), bytes) : 0, id, s_frame, ++s_gen};
+}
+int tex_find_copy(u32 addr) {
+    addr &= 0x01FFFFFF;
+    for (int i = 0; i < s_ncopy; i++) if (s_copy[i].addr == addr) return s_copy[i].id;
+    return -1;
+}
+
+static int copy_valid(Copy* c) {
+    if (c->gen != s_gen) { if (!ram_ok(c->addr, c->bytes) || hash(ram_ptr(c->addr), c->bytes) != c->hash) return 0; c->gen = s_gen; }
+    c->frame = s_frame; return 1;
+}
+int tex_find_valid_copy(u32 addr) {
+    addr &= 0x01FFFFFF;
+    for (int i = 0; i < s_ncopy; i++) if (s_copy[i].addr == addr && copy_valid(&s_copy[i])) return s_copy[i].id;
+    return -1;
+}
+
+int tex_bind(u32 addr, int w, int h, int f, u32 tlo, int tf, int levels) {
+    addr &= 0x01FFFFFF;
+    for (int i = 0; i < s_ncopy; i++) {
+        Copy* c = &s_copy[i]; if (c->addr != addr) continue;
+        if (copy_valid(c)) return c->id;
+    }
+    int isp = f >= 8 && f <= 10; const u8* tl = s_tmem + 0x80000 + (tlo & 0x7FFFF);
+    u32 key = (u32)w | (u32)h << 11 | (u32)f << 22 | (u32)(isp ? tf : 0) << 26 | (u32)levels << 28;
+    u32 slot = ((addr >> 5) * 2654435761u >> 16 ^ key * 31) % NTEX; Tex* t = NULL; Tex* vic = NULL;
+    u32 bytes = 0; for (int i = 0, a = w, b = h; i < levels; i++) { bytes += tex_size(a, b, f); a = a > 1 ? a / 2 : 1; b = b > 1 ? b / 2 : 1; }
+    if (!ram_ok(addr, bytes)) return 0;
+    u32 pn = f == 8 ? 32 : f == 9 ? 512 : 32768; if (isp && 0x80000 + tlo + pn > sizeof s_tmem) pn = (u32)sizeof s_tmem - 0x80000 - tlo;
+    u64 hh = 0, th = 0; int hashed = 0;
+    for (int k = 0; k < 16; k++) {
+        Tex* e = &s_tex[(slot + k) % NTEX];
+        if (e->bytes && e->addr == addr && e->key == key) {
+            if (e->gen == s_gen && !isp) { e->frame = s_frame; return e->id; }
+            if (!hashed) { hh = hash(ram_ptr(addr), bytes); th = isp ? hash(tl, pn) : 0; hashed = 1; }
+            if (e->hash == hh && e->tlhash == th) { e->gen = s_gen; e->frame = s_frame; return e->id; }
+        }
+        if (!vic || !e->bytes || (vic->bytes && e->frame < vic->frame)) if (!vic || vic->bytes) vic = e;
+    }
+    if (!hashed) { hh = hash(ram_ptr(addr), bytes); th = isp ? hash(tl, pn) : 0; }
+    t = vic; if (t->bytes) r_tex_free(t->id);
+    u32* px[12]; const u8* s = ram_ptr(addr);
+    for (int i = 0, a = w, b = h; i < levels; i++) { px[i] = malloc((size_t)a * b * 4); decode(s, a, b, f, tl, tf, px[i]); s += tex_size(a, b, f); a = a > 1 ? a / 2 : 1; b = b > 1 ? b / 2 : 1; }
+    *t = (Tex){addr, bytes, key, hh, th, r_tex_create(w, h, levels, (const u32* const*)px), w, h, levels, s_frame, s_gen};
+    for (int i = 0; i < levels; i++) free(px[i]);
+    return t->id;
+}
