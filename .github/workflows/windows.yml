@@ -25,6 +25,9 @@ jobs:
       - name: Make the portable zip
         shell: pwsh
         run: scripts/release.ps1 -OutDir "$env:RUNNER_TEMP/release"
+      - name: Check that the portable version can build
+        shell: pwsh
+        run: scripts/check-release.ps1 -Files "$env:RUNNER_TEMP/release/files" -WorkDir "$env:RUNNER_TEMP/check"
       - name: Make the installer
         shell: pwsh
         run: |
