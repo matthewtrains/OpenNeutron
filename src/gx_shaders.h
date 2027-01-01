@@ -1,10 +1,24 @@
-// HLSL sources. The pixel shader interprets TEV state directly, so no shader is ever
-// compiled during play.
+// HLSL sources. The pixel shader interprets TEV state directly, so nothing ever waits for a compiler. The same source
+// with the state filled in (SPECIAL, see special_source) is compiled in the background and takes over when ready.
 static const char* const HLSL_GX = R"HLSL(
 cbuffer PC : register(b0) {
-  int4 stage[16]; int4 ksel[16]; int4 creg[4]; int4 konst[4]; int4 texi[8]; float4 tscale[8];
-  int4 indmtx[3]; int4 indmtx2[3]; int4 indref[4]; int4 misc; int4 fogc; float4 fog; int4 ztex;
+  int4 stage_[16]; int4 ksel_[16]; int4 creg[4]; int4 konst[4]; int4 texi[8]; float4 tscale[8];
+  int4 indmtx[3]; int4 indmtx2[3]; int4 indref_[4]; int4 misc; int4 fogc; float4 fog; int4 ztex;
 };
+#ifdef SPECIAL
+static const int4 stage[16] = {STAGES}; static const int4 ksel[16] = {KSELS}; static const int4 indref[4] = {INDREFS};
+#define LOOP [unroll]
+#else
+#define stage stage_
+#define ksel ksel_
+#define indref indref_
+#define NSTAGE misc.x
+#define NIND misc.y
+#define ALPHAF misc.z
+#define DSTA misc.w
+#define FOGW fogc.w
+#define LOOP [loop]
+#endif
 Texture2D<float4> T[] : register(t0);
 SamplerState S[256] : register(s0);
 struct VO { float4 pos : SV_Position; float4 c0 : COLOR0; float4 c1 : COLOR1;
@@ -47,11 +61,11 @@ PO ps(VO i) {
   int4 ras0 = int4(round(i.c0 * 255.0)), ras1 = int4(round(i.c1 * 255.0));
   int4 r[4] = {creg[0], creg[1], creg[2], creg[3]};
   int3 ind[4] = {int3(0,0,0), int3(0,0,0), int3(0,0,0), int3(0,0,0)};
-  [loop] for (int n = 0; n < misc.y; n++) {
+  LOOP for (int n = 0; n < NIND; n++) {
     int4 f = indref[n]; ind[n] = samp(f.x, uv[f.y] / float2(1 << f.z, 1 << f.w), f.y).abg;
   }
   int2 prevtc = int2(0, 0); int bump = 0; int4 tex = int4(0, 0, 0, 0);
-  [loop] for (int s = 0; s < misc.x; s++) {
+  LOOP for (int s = 0; s < NSTAGE; s++) {
     int4 st = stage[s]; int map = st.z & 7, co = (st.z >> 4) & 7, ch = (st.z >> 12) & 7, id = st.w;
     float2 tc = uv[co];
     if (id != 0) {
@@ -95,18 +109,18 @@ PO ps(VO i) {
     int cd = (ce >> 22) & 3, adst = (ae >> 22) & 3;
     [unroll] for (int w2 = 0; w2 < 4; w2++) { if (w2 == cd) r[w2].rgb = oc; if (w2 == adst) r[w2].a = oa; }
   }
-  int ls = misc.x - 1; int4 o; int lc = (stage[ls].x >> 22) & 3, la = (stage[ls].y >> 22) & 3;
+  int ls = NSTAGE - 1; int4 o; int lc = (stage[ls].x >> 22) & 3, la = (stage[ls].y >> 22) & 3;
   o.rgb = r[lc].rgb & 255; o.a = r[la].a & 255;
-  int at = misc.z; bool p0 = cmpa((at >> 16) & 7, o.a, at & 255), p1 = cmpa((at >> 19) & 7, o.a, (at >> 8) & 255); int lg = (at >> 22) & 3;
+  int at = misc.z; bool p0 = cmpa((ALPHAF >> 16) & 7, o.a, at & 255), p1 = cmpa((ALPHAF >> 19) & 7, o.a, (at >> 8) & 255); int lg = (ALPHAF >> 22) & 3;
   bool keep = lg == 0 ? (p0 && p1) : lg == 1 ? (p0 || p1) : lg == 2 ? (p0 != p1) : (p0 == p1);
   if (!keep) discard;
-  int fs = fogc.w & 7;
+  int fs = FOGW & 7;
   if (fs != 0) {
-    float z = i.pos.z * 16777216.0, ze = (fogc.w & 8) ? fog.x * z / 16777216.0 : fog.x * 16777216.0 / max(fog.y - floor(z / fog.z), 1.0);
+    float z = i.pos.z * 16777216.0, ze = (FOGW & 8) ? fog.x * z / 16777216.0 : fog.x * 16777216.0 / max(fog.y - floor(z / fog.z), 1.0);
     float f = saturate(ze - fog.w); f = fs == 4 ? 1 - exp2(-8 * f) : fs == 5 ? 1 - exp2(-8 * f * f) : fs == 6 ? exp2(-8 * (1 - f)) : fs == 7 ? exp2(-8 * (1 - f) * (1 - f)) : f;
     o.rgb = int3(round(lerp(float3(o.rgb), float3(fogc.rgb), f)));
   }
-  PO po; po.c = float4(o) / 255.0; po.a = po.c.aaaa; if ((misc.w >> 8) & 1) po.c.a = (misc.w & 255) / 255.0; return po;
+  PO po; po.c = float4(o) / 255.0; po.a = po.c.aaaa; if ((DSTA >> 8) & 1) po.c.a = (misc.w & 255) / 255.0; return po;
 }
 )HLSL";
 
@@ -126,6 +140,20 @@ float4 ps(V i) : SV_Target {
   case 8: return float4(c.rrr, c.a); case 9: return float4(c.rrr, c.g); case 10: return float4(c.ggg, c.b);
   case 11: return float4(zb, 1); case 12: return float4(zb.yyy, zb.x); case 13: return zb.xxxx;
   }
+  return c;
+}
+)HLSL";
+
+static const char* const HLSL_QUAD = R"HLSL(
+cbuffer B : register(b1) { float4 rect; uint colour; int src; int mode; int pad; };
+Texture2D<float4> T[] : register(t0);
+SamplerState LS : register(s0, space1);
+struct V { float4 p : SV_Position; float2 t : TEXCOORD0; };
+V vs(uint id : SV_VertexID) { static const float2 q[6] = {{0,0},{1,0},{0,1},{0,1},{1,0},{1,1}}; V o; o.t = q[id]; o.p = float4(lerp(rect.xy, rect.zw, o.t), 0, 1); return o; }
+float4 ps(V i) : SV_Target {
+  float4 c = float4(colour & 255, colour >> 8 & 255, colour >> 16 & 255, colour >> 24) / 255.0;
+  if (mode == 1) c.a *= T[src].SampleLevel(LS, i.t, 0).r;
+  if (mode == 2) c.a *= 1 - abs(2 * i.t.x - 1);
   return c;
 }
 )HLSL";

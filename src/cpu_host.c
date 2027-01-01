@@ -1,6 +1,7 @@
 // Runs the recompiled code: dispatch loop, exceptions, timing and special registers.
 #define DOLRECOMP_CPU_HEADER "recomp_cpu.h"
 #include "runtime.h"
+#include <math.h>
 #include "generated.h"
 #include "game.h"
 #include <stdio.h>
@@ -18,6 +19,8 @@ static s64 s_tb_offset;
 #define MSR_EE 0x8000u
 
 u64 rt_cycles(void) { return s_now + (u64)(s_slice - g_cpu.downcount); }
+// For an interrupt that cannot wait: loops leave once they are this far over their time. The clock does not move.
+void cpu_interrupt_soon(void) { s64 t = s_slice - g_cpu.downcount; g_cpu.downcount = -(1 << 24); s_slice = t + g_cpu.downcount; }
 
 void rt_request_resched(void) {
     s_now = rt_cycles();
@@ -31,6 +34,7 @@ void ev_in(int id, u64 d) { ev_at(id, rt_cycles() + d); }
 void ev_cancel(int id) { s_ev[id] = ~0ull; }
 
 static u64 timebase(void) { return rt_cycles() / TB_DIV + s_tb_offset; }
+void cpu_set_clock(u32 seconds) { s_tb_offset = (s64)seconds * 40500000 - (s64)(rt_cycles() / TB_DIV); }    // the console's start-up program does this
 
 u32 rt_mftb(CPUState* cpu, u16 tbr, u32 cia) {
     (void)cpu; (void)cia;
@@ -180,6 +184,20 @@ static void trace_dump(void);
 static u32 s_trace[64]; static u32 s_tracei;
 
 void cpu_start(u32 entry);
+float g_extra = 1.35f;
+#ifdef GAME_VIEW_WINDOW
+// RwCameraSetViewWindow(camera, {half width, half height}): a scene that is seen in 4:3 is seen in 16:9, so that everything
+// in the wider picture is also drawn. The new numbers go below the stack, as the game may use its own again.
+int g_wide;
+static void widen_view(CPUState* c) {
+    u32 v = c->gpr[4], t = c->gpr[1] - 64; if (!ram_ok(v, 8) || !ram_ok(t, 8)) return;
+    u32 a = read_be32(ram_ptr(v)), b = read_be32(ram_ptr(v + 4)); float x, y; memcpy(&x, &a, 4); memcpy(&y, &b, 4);
+    if (!(y > 0.01f && y < 8 && x > y * 1.2f && x < y * 1.5f)) return;
+    x *= 4 / 3.0f * g_extra; memcpy(&a, &x, 4); write_be32(ram_ptr(t), a); write_be32(ram_ptr(t + 4), b); c->gpr[4] = t;
+}
+#else
+int g_wide;
+#endif
 static void enter_exception(u32 vector) {
     ppc_take_exception(&g_cpu, 0, vector, g_cpu.pc, 0);
 }
@@ -210,6 +228,39 @@ static void prof_dump(void) {
     qsort(s_prof, 65536, sizeof *s_prof, prof_cmp); rt_log("profile: %llu dispatches, %llu guest cycles", n, cyc);
     for (int i = 0; i < 40 && s_prof[i].pc; i++) rt_log("  %08X host %4.1f%% guest %4.1f%% calls %llu", s_prof[i].pc, 100.0 * s_prof[i].t / t, 100.0 * s_prof[i].cyc / cyc, s_prof[i].n);
 }
+// The game's memcpy goes byte by byte. This does the same in one step and takes as long in game time.
+static int copy_block(CPUState* c) {
+    u32 to = c->gpr[3], from = c->gpr[4], n = c->gpr[5]; if (!n || !ram_ok(to, n) || !ram_ok(from, n)) return 0;
+    memmove(ram_ptr(to), ram_ptr(from), n); c->downcount -= 9 + 4 * (s64)n; c->gpr[5] = 0; c->pc = c->lr & ~3u; return 1;
+}
+#ifdef GAME_HUD_PLACE
+// An item of the status display is so far from the left or the right edge (r4: 0 left, 1 middle, 2 right). In 16:9 the edges are
+// a sixth of 640 further out. Items are always made for that, and are moved when the picture is 4:3: each part of one has its
+// place written down, and thirds tell such places from other numbers.
+static struct { u32 at, side, born, moved[32]; int n, narrow; float x; } s_hud[64]; static u32 s_nhud;
+static float word_f(u32 a) { u32 v = _byteswap_ulong(*(u32*)ram_ptr(a)); float f; memcpy(&f, &v, 4); return f; }
+static void add_f(u32 a, float d) { float f = word_f(a) + d; u32 v; memcpy(&v, &f, 4); *(u32*)ram_ptr(a) = _byteswap_ulong(v); }
+static void hud_item(CPUState* c) {
+    u32 a = c->gpr[3], i = 0; c->fpr[1] = c->ps1[1] = (float)(c->fpr[1] - 320 / 3.0);
+    while (i < s_nhud && i < 64 && s_hud[i].at != a) i++; if (i >= 64 || i == s_nhud) i = s_nhud++ % 64;
+    s_hud[i].at = a; s_hud[i].side = c->gpr[4]; s_hud[i].born = g_vi_fields; s_hud[i].n = s_hud[i].narrow = 0; s_hud[i].x = (float)c->fpr[1];
+}
+void cpu_shape_field(void) {
+    for (u32 i = 0; i < s_nhud && i < 64; i++) {
+        u32 a = s_hud[i].at; if (s_hud[i].narrow == !g_wide || g_vi_fields < s_hud[i].born + 3) continue; float d = g_wide ? -320 / 3.0f : 320 / 3.0f, by = s_hud[i].side ? -d : d;
+        if (!ram_ok(a, 80) || _byteswap_ulong(*(u32*)ram_ptr(a + 56)) != s_hud[i].side || fabsf(word_f(a + 64) - s_hud[i].x) > 0.01f) { s_hud[i].narrow = !g_wide; s_hud[i].x = 1e9f; continue; }      // it is gone
+        if (!g_wide) {
+            u32 end = a + 0x2A0; for (u32 k = 0; k < s_nhud && k < 64; k++) if (s_hud[k].at > a && s_hud[k].at < end) end = s_hud[k].at;
+            float x = word_f(a + 36); s_hud[i].n = 0;
+            for (u32 p = a + 36; p < end && ram_ok(p, 4) && s_hud[i].n < 32; p += 4) { float v = word_f(p); if (p != a + 64 && fabsf(v) > 2 && fabsf(v - x) < 200 && fabsf(v - roundf(v)) > 0.3f && fabsf(v * 3 - roundf(v * 3)) < 0.01f) s_hud[i].moved[s_hud[i].n++] = p; }
+        }
+        for (int k = 0; k < s_hud[i].n; k++) add_f(s_hud[i].moved[k], by);
+        add_f(a + 64, d); s_hud[i].x += d; s_hud[i].narrow = !g_wide;
+    }
+}
+#else
+void cpu_shape_field(void) {}
+#endif
 void cpu_run(void) {
     u32 prof_from = getenv("JN_PROF") ? strtoul(getenv("JN_PROF"), NULL, 0) : ~0u;
     CPUState* c = &g_cpu;
@@ -232,11 +283,41 @@ void cpu_run(void) {
             DolRecompFunction fn = dolrecomp_find_original(pc);
             if (fn) {
                 if (pc == g_idle_pc) { c->downcount = 0; }
+#ifdef GAME_LOADER_WAIT
+                // Files are unpacked in turns that end at the next screen refresh, a thirtieth of a second apart. That is
+                // just short of two refreshes, so each turn would be over at once; a console is saved by its slower memory.
+                if (pc == GAME_LOADER_WAIT) c->fpr[1] = c->ps1[1] = 1e9;
+#endif
+#ifdef GAME_VIEW_WINDOW
+                if (pc == GAME_VIEW_WINDOW && g_wide) widen_view(c);
+#endif
+#ifdef GAME_HUD_PLACE
+                // An item of the status display, so far from the left or the right edge (r4: 0 left, 1 middle, 2 right). In 16:9 the edges are further out.
+                if (pc == GAME_HUD_PLACE && c->lr == GAME_HUD_PLACE_LR && c->gpr[4] != 1) hud_item(c);
+#endif
+#ifdef GAME_CULL_TAN
+                // The tangent of half the camera angle, asked for to decide what is in view. 16:9 shows a third more to the sides.
+                if (pc == GAME_CULL_TAN && c->lr == GAME_CULL_TAN_LR && g_wide) c->fpr[1] = c->ps1[1] = atan(tan(c->fpr[1]) * 4 / 3 * g_extra);
+#endif
+#ifdef GAME_HANIM_UPDATE
+                if (pc == GAME_HANIM_UPDATE) motion_skeleton(c->gpr[3]);
+#endif
+                if (pc == GAME_MEMCPY && copy_block(c)) continue;
                 if (s_prof) {           // JN_PROF=1: where guest and host time goes
                     s64 d0 = c->downcount; u64 t0 = __rdtsc(); fn(c);
                     u32 h = pc >> 2 & 0xFFFF; while (s_prof[h].pc && s_prof[h].pc != pc) h = (h + 1) & 0xFFFF;
                     s_prof[h].pc = pc; s_prof[h].n++; s_prof[h].t += __rdtsc() - t0; if (d0 > c->downcount) s_prof[h].cyc += d0 - c->downcount;
                 } else fn(c);
+#ifdef GAME_FIRST_MOVIE
+                // The start-up movies are being listed and the first ("Licensed by Nintendo") has just been put in its place.
+                // Counting from -1 puts the next one in the same place.
+                if (c->pc == GAME_FIRST_MOVIE) { u32 n = c->gpr[31] + GAME_MOVIE_COUNT; if (ram_ok(n, 4) && !*(u32*)ram_ptr(n)) *(u32*)ram_ptr(n) = ~0u; }
+#endif
+#ifdef GAME_DRAW_POLL
+                // Drawing is done at once here, so a "no" stays a "no" until the next hardware event. Where the game asks again
+                // and again (cmpwi r3,0; beq back to the question, 4182FFF4), go straight there.
+                if (pc == GAME_DRAW_POLL && !c->gpr[3] && ram_ok(c->pc, 8) && *(u32*)ram_ptr(c->pc + 4) == 0xF4FF8241u) c->downcount = 0;
+#endif
                 c->exception = 0;   // state already points at the vector
             } else if (pc < 0x1800) run_vector(pc);
             else if (pc == 0x81300000u) {   // the game restarts the console: OSResetSystem jumps to the boot loader
@@ -244,6 +325,7 @@ void cpu_run(void) {
                 u32 e = disc_boot(); if (!e) { g_quit = 2; break; }
                 s_dec_pending = 0; ev_cancel(EV_DEC); cpu_start(e);
             }
+            else if (jimmy_pc(pc)) c->pc = jimmy_hook(c);
             else if (pc < GC_MAIN_RAM_SIZE) c->pc = pc | 0x80000000u;
             else {
                 rt_log("fatal: jump to non-recompiled address %08X (lr=%08X r3=%08X)", pc, c->lr, c->gpr[3]);
@@ -290,4 +372,15 @@ void cpu_start(u32 entry) {
     g_cpu.msr = 0x00002032u;        // FP, IR, DR, RI
     g_cpu.hid2 = PPC_HID2_LSQE | PPC_HID2_PSE | PPC_HID2_LCE;
     s_spr[1008] = 0x0011C464u;
+}
+// Runs one function of the game by itself, with nothing else of the console going (for reading movies, see movie.cpp)
+u32 cpu_call(u32 fn, const u32* args, int n) {
+    CPUState* c = &g_cpu; const u32 back = 0x00F10000u; cpu_start(fn); c->msr &= ~(u32)MSR_EE; c->lr = back; c->gpr[1] = 0x817F0000u; c->gpr[2] = GAME_R2; c->gpr[13] = GAME_R13;
+    for (int i = 0; i < n; i++) c->gpr[3 + i] = args[i];
+    while (c->pc != back) {
+        c->downcount = 1 << 30; DolRecompFunction f = dolrecomp_find_original(c->pc);
+        if (!f) { rt_log("movie decoder: jump to %08X", c->pc); return ~0u; }
+        if (c->pc == GAME_MEMCPY && copy_block(c)) continue; f(c); c->exception = 0;
+    }
+    return c->gpr[3];
 }

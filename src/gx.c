@@ -1,6 +1,8 @@
 // GX command processor: parses the command stream, runs vertex transform and lighting
 // on the CPU, and hands triangles plus TEV state to the renderer.
 #include "gx_internal.h"
+#include "game.h"
+#include <windows.h>
 #include <math.h>
 #include <intrin.h>
 #include <stdio.h>
@@ -11,9 +13,9 @@ static u32 s_vcd[2], s_vat[8][3], s_abase[16], s_astride[16], s_midx[2];
 static u32 s_xf[0x1060];
 static float* const XFF = (float*)s_xf;
 static u32 s_tev_color[4][2], s_tev_konst[4][2];
-#define MAXV 60000
+#define MAXV 65535         // as many corners as one shape can have, and as 16-bit numbers can count
 static GxVertex* s_v; static u16* s_i; static u32 s_nv, s_ni;
-static u64 s_prims, s_verts, s_draws;
+static u64 s_prims, s_verts, s_draws, s_draws_before; static u32 s_busy;   // s_busy: draws in the picture before
 static u32 s_copies; static const char* s_cullmap; static int s_noacmp;
 u64 g_t_gx; u32 g_frames;
 
@@ -92,10 +94,66 @@ static void note_mode(void) {
     }
     s_mode[i].draws++; s_mode[i].idx += s_ni / 3;
 }
+// The boards painted with what is outside the windows, by their picture
+static int painted_board(const GxPixelConst* p) {
+    if (!outside_on()) return 0;
+    for (int i = 0; i < p->misc[0]; i++) if (p->stage[i][2] >> 8 & 1) { u64 h = tex_picture(p->tex[p->stage[i][2] & 7][0]); if (h == 0x4818D6FB9E6AF5DFull || h == 0x15DEBCFD7B20C12Eull) return 1; }
+    return 0;
+}
+// The rooms' shadows go on when everything solid is drawn: before the first flat thing on top, or else at the end
+static float s_narrow;
+int g_shadows = 1; static RoomConst s_room; static int s_room_n, s_shaded;
+static float ram_f(u32 a) { u32 v = read_be32(ram_ptr(a & 0x3FFFFFF)); float f; memcpy(&f, &v, 4); return f; }
+static void room_seen(void) {               // how the room is being looked at
+    const float* pr = &XFF[0x1020], * vp = &XFF[0x101A]; if (s_narrow != 1 && fabsf(vp[0]) < 300) return; if (fabsf(vp[0]) < 300 || fabsf(vp[1]) < 180) return;
+    float ox = (float)((s_bp[0x59] & 0x3FF) * 2), oy = (float)((s_bp[0x59] >> 10 & 0x3FF) * 2); RoomConst* c = &s_room; s_room_n++;
+    c->a[0] = pr[0] * s_narrow * vp[0] * 2 / EFB_W; c->a[2] = -pr[1] * s_narrow * vp[0] * 2 / EFB_W + (vp[3] - ox) * 2 / EFB_W - 1;
+    c->a[1] = -pr[2] * vp[1] * 2 / EFB_H; c->a[3] = 1 + pr[3] * vp[1] * 2 / EFB_H - (vp[4] - oy) * 2 / EFB_H;
+    c->d[0] = (-pr[4] * vp[2] + vp[5]) / 16777216; c->d[1] = pr[5] * vp[2] / 16777216; c->d[2] = 1;
+}
+static void room_shadows(void) {
+    int n = s_room_n; s_room_n = 0; if (n < 12 || s_shaded) return;
+#ifdef GAME_CAMERA
+    if (!g_shadows) return; float x = ram_f(GAME_CAMERA), y = ram_f(GAME_CAMERA + 4), z = ram_f(GAME_CAMERA + 8), l = sqrtf(x * x + z * z), k = sqrtf(x * x + y * y + z * z); if (!(l > 1e-3f) || !(k > 0.5f && k < 2)) return;
+    s_room.up[0] = 0; s_room.up[1] = l / k; s_room.up[2] = -y / k; r_room(&s_room); sm_room(&s_room); s_shaded = 1;      // up, as seen by a camera that never leans to the side
+#endif
+}
+// Glass that hides what is behind it from being drawn, such as the domes of the enemies: this game draws it before the walls, which
+// then are missing in it. It waits until the solid things are done.
+#define HELD 48
+static struct { GxVertex* v; u16* i; void* seg; u32 nv, ni, ns, cv, ci, cs; GxDrawState st; GxPixelConst pc; } s_held[HELD]; static int s_nheld; static u64 s_st_held, s_st_late;
+static void release(void) {
+    if (!s_nheld) return; void* seg = NULL; u32 cap = 0, n = sm_take(&seg, &cap);
+    for (int k = 0; k < s_nheld; k++) { sm_give(s_held[k].seg, s_held[k].ns); r_draw(s_held[k].v, s_held[k].nv, s_held[k].i, s_held[k].ni, &s_held[k].st, &s_held[k].pc); sm_draw(s_held[k].v, s_held[k].nv, s_held[k].i, s_held[k].ni, &s_held[k].st, &s_held[k].pc); sm_drop(); s_draws++; }
+    s_st_held += s_nheld; s_nheld = 0; sm_give(seg, n); free(seg);
+}
+static int hold(const GxDrawState* st, const GxPixelConst* pc) {
+    if (s_nheld == HELD) { release(); return 0; } int k = s_nheld;
+    if (s_nv > s_held[k].cv) { void* p = realloc(s_held[k].v, s_nv * sizeof *s_v); if (!p) return 0; s_held[k].v = p; s_held[k].cv = s_nv; }
+    if (s_ni > s_held[k].ci) { void* p = realloc(s_held[k].i, s_ni * 2); if (!p) return 0; s_held[k].i = p; s_held[k].ci = s_ni; }
+    memcpy(s_held[k].v, s_v, s_nv * sizeof *s_v); memcpy(s_held[k].i, s_i, s_ni * 2); s_held[k].nv = s_nv; s_held[k].ni = s_ni; s_held[k].st = *st; s_held[k].pc = *pc; s_held[k].ns = sm_take(&s_held[k].seg, &s_held[k].cs); s_nheld++; return 1;
+}
+static int held_uses(int id) { for (int k = 0; k < s_nheld; k++) for (int i = 0; i < 8; i++) if (id > 0 && s_held[k].pc.tex[i][0] == id) return 1; return 0; }
+static int in_turn(const GxDrawState* st, const GxPixelConst* pc) {        // 0: it was put off
+#ifdef GAME_CAMERA
+    int flat = s_xf[0x1026] & 1, clear_ = (st->blend & 1) && (st->blend >> 8 & 7) == 4 && (st->blend >> 5 & 7) == 5, solid = (st->zmode & 0x11) == 0x11;
+    if (st->scissor[2] - st->scissor[0] < 320) return 1;         // the characters' own shadows, made small in a corner while the room is drawn
+    if (flat) { room_shadows(); release(); return 1; }
+    if (clear_ && solid) return !hold(st, pc);
+    if (st->blend & 1 && !solid) { if (s_room_n >= 30) room_shadows(); release(); return 1; }
+    if (solid) { if (s_shaded) s_st_late++; else room_seen(); }
+#else
+    (void)st; (void)pc;
+#endif
+    return 1;
+}
+static int s_own_tex = -1;          // drawn with a texture of ours instead of the game's
 static void flush(void) {
     if (!s_ni) { s_nv = 0; return; }
     GxPixelConst pc; GxDrawState st;
     build_pixel(&pc);
+    if (s_own_tex >= 0) for (int i = 0; i < pc.misc[0]; i++) { int m = pc.stage[i][2] & 7; if (pc.stage[i][2] >> 8 & 1) { pc.tex[m][0] = s_own_tex; pc.tex[m][1] = r_sampler(0xD5, 0, 2); } }
+    if (painted_board(&pc)) { sm_drop(); s_nv = s_ni = 0; return; }
     st.blend = s_bp[0x41]; st.zmode = s_bp[0x40]; st.cull = s_bp[0] >> 14 & 3; if (s_cullmap) st.cull = s_cullmap[st.cull] - 48;
     if (g_verbose) note_mode();
     static u32 dump_at = 1; if (dump_at == 1) { const char* e = getenv("JN_DRAWDUMP"); dump_at = e ? strtoul(e, NULL, 0) : 0; }
@@ -109,7 +167,8 @@ static void flush(void) {
     st.scissor[0] = (int)(s_bp[0x20] >> 12 & 0x7FF) - ox; st.scissor[1] = (int)(s_bp[0x20] & 0x7FF) - oy;
     st.scissor[2] = (int)(s_bp[0x21] >> 12 & 0x7FF) - ox + 1; st.scissor[3] = (int)(s_bp[0x21] & 0x7FF) - oy + 1;
     for (int i = 0; i < 4; i++) { int m = (i & 1) ? EFB_H : EFB_W; if (st.scissor[i] < 0) st.scissor[i] = 0; if (st.scissor[i] > m) st.scissor[i] = m; }
-    if (st.cull != 3 && st.scissor[0] < st.scissor[2] && st.scissor[1] < st.scissor[3]) { r_draw(s_v, s_nv, s_i, s_ni, &st, &pc); s_draws++; }
+    if (st.cull != 3 && st.scissor[0] < st.scissor[2] && st.scissor[1] < st.scissor[3] && in_turn(&st, &pc)) { r_draw(s_v, s_nv, s_i, s_ni, &st, &pc); sm_draw(s_v, s_nv, s_i, s_ni, &st, &pc); s_draws++; }
+    sm_drop();
     s_nv = s_ni = 0;
 }
 
@@ -242,6 +301,14 @@ static void light_channel(u32 ctrl, u32 mat, u32 amb, u32 vcol, const float* pos
 }
 static u32 swap_rgba(u32 v) { return __builtin_bswap32(v); }
 
+// 16:9: the picture is drawn as wide as ever and shown wider. What the game did not already widen is made narrower, which
+// keeps menus and the energy display in shape, in the middle. Things as wide as the screen stay so (see draw).
+static float s_narrow = 1;
+static void set_narrow(void) {
+    const float* pr = &XFF[0x1020]; int left = (int)(s_bp[0x20] >> 12 & 0x7FF), right = (int)(s_bp[0x21] >> 12 & 0x7FF);
+    int whole = g_wide && fabsf(XFF[0x101A]) > 300 && right - left > 600, flat = s_xf[0x1026] & 1; float shape = fabsf(pr[2]) / fabsf(pr[0]);
+    s_narrow = !whole ? 1 : flat || shape < 1.5f ? 0.75f : shape > 1.6f * g_extra && shape < 2 * g_extra ? g_extra : 1;   // the last: see widen_view
+}
 static void transform(const RawVertex* r, GxVertex* o) {
     float p[3], n[9]; const float* pm = &XFF[(r->pm & 63) * 4]; const float* nm = &XFF[0x400 + (r->pm & 31) * 3];
     mul34(pm, r->pos, 1, p);
@@ -250,10 +317,11 @@ static void transform(const RawVertex* r, GxVertex* o) {
     const float* pr = &XFF[0x1020]; float cx, cy, cz, cw;
     if (s_xf[0x1026] & 1) { cx = pr[0] * p[0] + pr[1]; cy = pr[2] * p[1] + pr[3]; cz = pr[4] * p[2] + pr[5]; cw = 1; }
     else { cx = pr[0] * p[0] + pr[1] * p[2]; cy = pr[2] * p[1] + pr[3] * p[2]; cz = pr[4] * p[2] + pr[5]; cw = -p[2]; }
+    cx *= s_narrow;
     const float* vp = &XFF[0x101A];
     float ox = (float)((s_bp[0x59] & 0x3FF) * 2), oy = (float)((s_bp[0x59] >> 10 & 0x3FF) * 2);
-    // pixel centres are at 7/12 on the original hardware
-    float sx = cx * vp[0] + cw * (vp[3] - ox - 1 / 12.0f), sy = cy * vp[1] + cw * (vp[4] - oy - 1 / 12.0f);
+    // Pixel centres are at 7/12 on the original hardware. With several pixels for each of its own that would leave the outermost uncovered.
+    float mid = r_fine() ? 0 : 1 / 12.0f, sx = cx * vp[0] + cw * (vp[3] - ox - mid), sy = cy * vp[1] + cw * (vp[4] - oy - mid);
     o->pos[0] = sx * (2.0f / EFB_W) - cw; o->pos[1] = cw - sy * (2.0f / EFB_H);
     o->pos[2] = (cz * vp[2] + cw * vp[5]) / 16777216.0f; o->pos[3] = cw;
     if (s_xf[0x1005] & 1) o->clip[0] = o->clip[1] = 1; else { o->clip[0] = cz + cw; o->clip[1] = -cz; }
@@ -310,11 +378,76 @@ static void wide(GxVertex* a, GxVertex* b, float px, float py, float toff, u32 t
     }
     tri(base, base + 1, base + 2); tri(base, base + 2, base + 3);
 }
+static int s_nested;            // inside a display list, whose address tells what is being drawn
+static u64 mix(u64 h, u64 v) { h = (h ^ v) * 0xFF51AFD7ED558CCDull; return h ^ h >> 32; }
+static int s_out_done;                       // the neighborhood is in this picture already
+static void draw_outside(const RawVertex* sky) {
+    if (s_out_done) return; OutConst c; GxVertex o, e; float clip[3][4]; RawVertex r = *sky; memset(r.pos, 0, 12); transform(&r, &o);
+    for (int j = 0; j < 3; j++) { memset(r.pos, 0, 12); r.pos[j] = 1; transform(&r, &e); for (int k = 0; k < 4; k++) clip[j][k] = e.pos[k] - o.pos[k]; }
+    if (outside_view(&XFF[(r.pm & 63) * 4], clip, &c)) { r_outside(&c); sm_outside(&c); s_out_done = 1; }
+}
+static int s_leave; static u32 s_leave_col[2];     // leave out what the display list draws, but note its colour
+static int movie_bound(void) {        // a texture that is not a copy of the screen
+    u32 o = s_bp[0x28]; if (!(o >> 6 & 1)) return 0; int m = o & 7; return tex_find_copy((s_bp[(m & 4 ? 0xB0 : 0x94) + (m & 3)] & 0xFFFFFF) << 5) <= 0;
+}
+// A flat shape that goes from one side to the other is a fade, a bar or a picture of the screen itself. A movie is not.
+// Shapes that fill the screen may start a fraction of the console's pixel inside it. Drawn finer, that would leave a strip at the
+// edge that is never cleared and collects whatever was there.
+static void to_edges(u32 from) {
+    for (u32 i = from; i < s_nv; i++) { GxVertex* v = &s_v[i]; float w = v->pos[3], e = s_narrow * w; if (fabsf(fabsf(v->pos[0]) - e) < 0.0019f * w) v->pos[0] = v->pos[0] < 0 ? -e : e; if (fabsf(fabsf(v->pos[1]) - w) < 0.0023f * w) v->pos[1] = v->pos[1] < 0 ? -w : w; }
+}
+static void fill_width(u32 from) {
+    float lo = 9, hi = -9, top = -9, low = 9; for (u32 i = from; i < s_nv; i++) { const float* p = s_v[i].pos; if (p[3] <= 0) return; float x = p[0] / p[3], y = p[1] / p[3]; if (x < lo) lo = x; if (x > hi) hi = x; if (y > top) top = y; if (y < low) low = y; }
+    // Shadows are drawn small, in the corner, before they are used: nothing there is moved
+    if (hi <= -0.75f + 0.75f * 0.41f && fabsf(lo + 0.75f) < 0.001f && fabsf(top - 1) < 0.001f && s_nv - from == 4 && (top - low) * EFB_H >= (hi - lo) / 0.75f * EFB_W * 0.98f && (top - low) * EFB_H <= (hi - lo) / 0.75f * EFB_W * 1.02f) { for (u32 i = from; i < s_nv; i++) s_v[i].pos[0] /= s_narrow; return; }
+    // A backdrop in several pieces: the sides that touch the old edge go to the new one
+    if ((lo > -0.74f || hi < 0.74f) && s_nv - from == 4) { for (u32 i = from; i < s_nv; i++) { GxVertex* v = &s_v[i]; if (fabsf(fabsf(v->pos[0]) - 0.75f * v->pos[3]) < 0.0012f * v->pos[3]) v->pos[0] /= s_narrow; } return; }
+    if (lo > -0.74f || hi < 0.74f) return;
+    if (top - low > 1.2f && movie_bound()) {
+        // With a menu on top (see s_busy) it is only a background: enlarged to fill the picture.
+        if (s_busy > 10 && hi - lo > 1.48f) for (u32 i = from; i < s_nv; i++) { s_v[i].pos[0] /= s_narrow; s_v[i].pos[1] /= s_narrow; }
+        return;
+    }
+    for (u32 i = from; i < s_nv; i++) s_v[i].pos[0] /= s_narrow;
+}
+#ifdef GAME_HUD_ICON
+// This game's status display is made of square icons, some with a number beside them. In 16:9 those near the left or right edge go
+// out to the real one. Icons in a row belong together; the row is taken from the picture before, as they arrive one at a time.
+static void place_icon(u32 b) {
+    typedef struct { float x, y; } Icon; static Icon was[32], is[32]; static int nwas, nis, side; static u32 seen; static float ix, iy, reach; extern u32 g_frames;
+    if (seen != g_frames) { seen = g_frames; memcpy(was, is, sizeof is); nwas = nis; nis = 0; ix = -999; }
+    float lo = 1e9f, hi = -1e9f, top = 1e9f, low = -1e9f; for (u32 i = b; i < s_nv; i++) { const float* p = s_v[i].pos; float x = (p[0] / s_narrow + 1) * 320, y = (1 - p[1]) * EFB_H / 2; if (x < lo) lo = x; if (x > hi) hi = x; if (y < top) top = y; if (y > low) low = y; }
+    if (fabsf(hi - lo - GAME_HUD_ICON) < 0.5f && fabsf(low - top - GAME_HUD_ICON) < 0.5f) {
+        if (nis < 32) is[nis++] = (Icon){lo, top};
+        ix = lo; iy = top; reach = hi; float l = lo, h = hi; for (int again = 1; again;) { again = 0; for (int k = 0; k < nwas; k++) if (fabsf(was[k].y - top) < 6) { float x = was[k].x, X = x + GAME_HUD_ICON; if (x < l && X > l - 24) l = x, again = 1; if (X > h && x < h + 24) h = X, again = 1; } }
+        side = h < 240 ? -1 : l > 400 ? 1 : 0;
+    } else if (low - top < 40 && top > iy - 8 && low < iy + GAME_HUD_ICON + 8 && lo >= ix && lo < reach + 24) { if (hi > reach) reach = hi; }
+    else return;
+    for (u32 i = b; i < s_nv; i++) s_v[i].pos[0] += side * (1 - s_narrow);
+}
+#endif
+// JN_POPS=1: tell of everything in the scene that was not there in the picture before, and is well inside it (debugging)
+static void look_for_pops(u64 list, u32 from) {
+    static struct { u64 list; u32 seen; } t[65536]; static u32 now, last; extern u32 g_frames; if (last != g_frames) { last = g_frames; now++; }
+    u32 h = (u32)(list >> 13 ^ list >> 5) & 65535; while (t[h].list && t[h].list != list) h = (h + 1) & 65535;
+    int fresh = t[h].seen + 1 < now; t[h].list = list; if (t[h].seen == now) return;
+    t[h].seen = now; if (!fresh) return;
+    float lo = 9, hi = -9, top = -9, low = 9, w = 1e9f;
+    for (u32 i = from; i < s_nv; i++) { const float* p = s_v[i].pos; if (p[3] <= 0) return; float x = p[0] / p[3], y = p[1] / p[3]; if (x < lo) lo = x; if (x > hi) hi = x; if (y > top) top = y; if (y < low) low = y; if (p[3] < w) w = p[3]; }
+    float side = hi + 1 < 1 - lo ? hi + 1 : 1 - lo, rim = top + 1 < 1 - low ? top + 1 : 1 - low;      // how far it reaches into the picture from the nearest edge
+    if (side > 0.25f && rim > 0.25f && (hi - lo) * (top - low) > 0.002f) rt_log("pop %u: %.2f,%.2f to %.2f,%.2f distance %.1f list %llX", g_vi_fields, lo, top, hi, low, w, list >> 8);
+}
 static void draw(int prim, int fmt, const u8* d, u32 n, const Layout* L) {
+    if (s_leave) { if (s_leave == 1 && n) { RawVertex r; decode(L, d, &r); memcpy(s_leave_col, r.col, 8); s_leave = 2; } return; }
     s_prims++; s_verts += n;
-    if (s_nv + n * 4 > MAXV || s_ni + n * 6 > MAXV * 3) flush();
-    if (n * 4 > MAXV) { rt_log("gx: primitive too large (%u)", n); return; }
-    u32 b = s_nv; RawVertex r;
+    u32 nv = prim >= 5 ? n * 4 : n, ni = prim >= 5 ? n * 6 : n * 3;      // lines and points are drawn as rectangles
+    if (nv > MAXV) { for (u32 i = 0; i < n; i += 8000) draw(prim, fmt, d + i * L->size, n - i > 8000 ? 8000 + (prim == 6) : n - i, L); return; }
+    if (s_nv + nv > MAXV || s_ni + ni > MAXV * 3) flush();
+    set_narrow();
+    u32 b = s_nv; RawVertex r; u64 list = s_nested ? (u64)(d - g_cpu.ram) << 8 | prim : 0, key = s_nested ? mix((u64)(d - g_cpu.ram) << 8 | prim, s_abase[0]) : mix((u64)n << 32 | (u32)prim << 8 | 1, s_bp[0x94]);
+    if (s_nested && n == 4 && !(s_xf[0x1026] & 1) && outside_on()) {       // the box with the painted sky: 300 to every side of the camera
+        decode(L, d, &r); if (fabsf(r.pos[0]) == 300 && fabsf(r.pos[1]) == 300 && fabsf(r.pos[2]) == 300) { flush(); draw_outside(&r); return; }
+    }
     if (prim >= 5) {                // lines and points become screen-space quads
         static GxVertex tmp[2]; float lw = (s_bp[0x22] & 255) / 12.0f, ps = (s_bp[0x22] >> 8 & 255) / 12.0f;
         for (u32 i = 0; i < n; i++) {
@@ -331,9 +464,16 @@ static void draw(int prim, int fmt, const u8* d, u32 n, const Layout* L) {
             }
             tmp[0] = v;
         }
-        return;
+        sm_prim(key, list, b, s_nv - b); return;
     }
-    for (u32 i = 0; i < n; i++) { decode(L, d + i * L->size, &r); transform(&r, &s_v[s_nv++]); }
+    for (u32 i = 0; i < n; i++) { decode(L, d + i * L->size, &r); transform(&r, &s_v[s_nv++]); if (!s_nested && g_smooth) { u64 q; memcpy(&q, r.tc[0], 8); key = mix(key, q); } }
+    if (n == 4 && (s_xf[0x1026] & 1)) to_edges(b);
+#ifdef GAME_HUD_ICON
+    if (n == 4 && s_narrow < 1 && (s_xf[0x1026] & 1) && (s_bp[0x28] >> 6 & 1)) place_icon(b);
+#endif
+    if (s_narrow < 1 && ((s_xf[0x1026] & 1) || XFF[0x1020] == XFF[0x1022])) fill_width(b);
+    { static int pops = -1; if (pops < 0) pops = getenv("JN_POPS") != NULL; if (pops && s_nested && !(s_xf[0x1026] & 1)) look_for_pops(list, b); }
+    sm_prim(key, list, b, n);
     switch (prim) {
     case 0: case 1: for (u32 i = 0; i + 3 < n; i += 4) { tri(b + i, b + i + 1, b + i + 2); tri(b + i, b + i + 2, b + i + 3); }
         if (n % 4 == 3) tri(b + n - 3, b + n - 2, b + n - 1); break;
@@ -344,16 +484,25 @@ static void draw(int prim, int fmt, const u8* d, u32 n, const Layout* L) {
 }
 
 // ---- register writes ---------------------------------------------------------------------------
+static void draw_jimmy(int which) {
+    static float p[8192][3], nr[8192][3], uv[8192][2]; const u16* ix; u32 ni = jimmy_indices(&ix), n = jimmy_vertices(which, p, nr, uv); RawVertex r; memset(&r, 0, sizeof r);
+    flush(); r.pm = s_midx[0] & 63; for (int i = 0; i < 4; i++) { r.tm[i] = s_midx[0] >> (6 + 6 * i) & 63; r.tm[4 + i] = s_midx[1] >> (6 * i) & 63; } memcpy(r.col, s_leave_col, 8);
+    for (u32 i = 0; i < n; i++) { memcpy(r.pos, p[i], 12); memcpy(r.nrm, nr[i], 12); memcpy(r.tc[0], uv[i], 8); transform(&r, &s_v[s_nv++]); }
+    memcpy(s_i, ix, ni * 2); s_ni = ni; sm_prim(mix(0x4A494D4D59ull, s_vcd[0]), 0, 0, n);
+    s_own_tex = jimmy_texture(); flush(); s_own_tex = -1;
+}
 static void efb_copy(u32 v) {
-    flush();
+    flush(); if (s_nheld && ((v >> 14 & 1) || (s_bp[0x4A] & 1023) + 1 >= 320 || held_uses(tex_find_copy((s_bp[0x4B] & 0xFFFFFF) << 5)))) { if (v >> 14 & 1) room_shadows(); release(); }
     int x = s_bp[0x49] & 1023, y = s_bp[0x49] >> 10 & 1023, w = (s_bp[0x4A] & 1023) + 1, h = (s_bp[0x4A] >> 10 & 1023) + 1;
     u32 addr = (s_bp[0x4B] & 0xFFFFFF) << 5;
     s_copies++;
     if (x < EFB_W && y < EFB_H) {
         if (v >> 14 & 1) {          // to the display buffer
+            room_shadows(); s_shaded = 0;
             u32 stride = (s_bp[0x4D] & 1023) << 5;
             int old = tex_find_copy(addr);
-            tex_register_copy(addr, stride * h, r_efb_copy(x, y, w, h, 0, 0, old)); g_frames++;
+            int id = r_efb_copy(x, y, w, h, 0, 0, old); tex_register_copy(addr, stride * h, id); g_frames++;
+            sm_copy(x, y, w, h, 0, 0, id); sm_frame(id); s_out_done = 0;
         } else {
             int half = v >> 9 & 1, intensity = v >> 15 & 1, fmt = (v >> 4 & 7) | (v >> 3 & 1) << 3, depth = (s_bp[0x43] & 7) == 3, mode, tf;
             // modes: 0 rgb1, 1 rgba, 2 I(4/8), 3 IA, 4 A, 5 R, 6 G, 7 B, 8 RA, 9 RG, 10 GB, 11 depth24, 12 depth16, 13 depth8
@@ -363,12 +512,13 @@ static void efb_copy(u32 v) {
             if (depth) mode = fmt == 6 ? 11 : fmt == 3 || fmt >= 11 ? 12 : 13;
             else if ((s_bp[0x43] & 7) != 1 && (mode == 1)) mode = 0;
             int dw = half ? w / 2 : w, dh = half ? h / 2 : h; int old = tex_find_copy(addr);
-            tex_register_copy(addr, tex_size(dw, dh, tf), r_efb_copy(x, y, w, h, half, mode, old));
+            int id = r_efb_copy(x, y, w, h, half, mode, old); tex_register_copy(addr, tex_size(dw, dh, tf), id); sm_copy(x, y, w, h, half, mode, id);
         }
     }
     if (v >> 11 & 1) {
         float c[4] = {(s_bp[0x4F] & 255) / 255.0f, (s_bp[0x50] >> 8 & 255) / 255.0f, (s_bp[0x50] & 255) / 255.0f, (s_bp[0x4F] >> 8 & 255) / 255.0f};
-        r_clear(x, y, w, h, s_bp[0x41] >> 3 & 1, s_bp[0x41] >> 4 & 1, s_bp[0x40] >> 4 & 1, c, (s_bp[0x51] & 0xFFFFFF) / 16777215.0f);
+        int cc = s_bp[0x41] >> 3 & 1, ca = s_bp[0x41] >> 4 & 1, cz = s_bp[0x40] >> 4 & 1; float z = (s_bp[0x51] & 0xFFFFFF) / 16777215.0f;
+        r_clear(x, y, w, h, cc, ca, cz, c, z); sm_clear(x, y, w, h, cc, ca, cz, c, z);
     }
 }
 static void bp_write(u32 v) {
@@ -376,9 +526,7 @@ static void bp_write(u32 v) {
     if (r == 0xFE) { s_bpmask = v & 0xFFFFFF; return; }
     s_bpmask = 0xFFFFFF;
     switch (r) {
-    case 0x45: flush(); if (val & 2) pe_signal_finish(); return;
-    case 0x47: flush(); pe_signal_token((u16)val, 0); return;
-    case 0x48: flush(); pe_signal_token((u16)val, 1); return;
+    case 0x45: case 0x47: case 0x48: flush(); return;       // what these tell the game: gx_thread.c
     case 0x52: s_bp[r] = val; efb_copy(val); return;
     case 0x65: flush(); s_bp[r] = val; tex_load_tlut((s_bp[0x64] & 0xFFFFFF) << 5, (val & 1023) << 9, (val >> 10 & 2047) << 5); return;
     case 0x66: flush(); tex_invalidate(); return;
@@ -407,7 +555,7 @@ static void cp_write(u8 r, u32 v) {
 // Pixels the CPU writes directly into the frame buffer (loading pictures) are collected
 // here and drawn as one picture before the next graphics command.
 static u32* s_poke; static int s_px0 = 9999, s_py0 = 9999, s_px1, s_py1;
-void gx_poke(u32 a, u32 v) {
+void draw_poke(u32 a, u32 v) {
     int x = a >> 2 & 1023, y = a >> 12 & 1023;
     if ((a >> 22 & 1) || x >= EFB_W || y >= EFB_H) return;      // depth writes are not supported
     if (!s_poke && !(s_poke = calloc(EFB_W * EFB_H, 4))) return;
@@ -419,7 +567,7 @@ static void poke_flush(void) {
     if (!tmp && !(tmp = malloc(EFB_W * EFB_H * 4))) return;
     for (int y = 0; y < h; y++) memcpy(tmp + y * w, s_poke + (s_py0 + y) * EFB_W + s_px0, w * 4);
     if (tex > 0) r_tex_free(tex);
-    const u32* l = tmp; tex = r_tex_create(w, h, 1, &l); r_blit(tex, s_px0, s_py0, w, h);
+    const u32* l = tmp; tex = r_tex_create(w, h, 1, &l); r_blit(tex, s_px0, s_py0, w, h); sm_blit(tex, s_px0, s_py0, w, h);
     s_px0 = s_py0 = 9999; s_px1 = s_py1 = 0;
 }
 
@@ -441,7 +589,8 @@ static u32 run(const u8* d, u32 len) {
             p += 5;
         } else if (op == 0x40) {
             if (l < 9) break; u32 a = read_be32(d + p + 1), n = read_be32(d + p + 5);
-            if (ram_ok(a, n)) { u32 u = run(ram_ptr(a), n); static int w; if (u < n && w++ < 10) rt_log("gx: display list %08X stopped at %X of %X", a, u, n); } else rt_log("gx: bad display list %08X+%X", a, n);
+            int who = 0, sub = s_leave ? 0 : jimmy_mesh(s_abase[0], a, s_vcd[0], &who);
+            if (ram_ok(a, n)) { s_nested++; if (sub) s_leave = 1; u32 u = run(ram_ptr(a), n); s_nested--; if (sub) { int any = s_leave == 2; s_leave = 0; if (any && sub == 2) draw_jimmy(who); } static int w; if (u < n && w++ < 10) rt_log("gx: display list %08X stopped at %X of %X", a, u, n); } else rt_log("gx: bad display list %08X+%X", a, n);
             p += 9;
         } else if (op == 0x61) { if (l < 5) break; bp_write(read_be32(d + p + 1)); p += 5; }
         else if (op >= 0x80 && op < 0xC0) {
@@ -453,23 +602,71 @@ static u32 run(const u8* d, u32 len) {
     return p;
 }
 
-u32 gx_run(const u8* d, u32 len) { u64 t = __rdtsc(); if (s_px1) poke_flush(); u32 n = run(d, len); g_t_gx += __rdtsc() - t; return n; }
+void draw_commands(const u8* d, u32 len) { u64 t = __rdtsc(); if (s_px1) poke_flush(); run(d, len); g_t_gx += __rdtsc() - t; }
 
 // ---- host interface ------------------------------------------------------------------------------
-static int s_shown = -1;
-int gx_init(void* hwnd) { tex_init(); s_cullmap = getenv("JN_CULL"); s_noacmp = getenv("JN_NOACMP") != NULL;
+static int s_shown = -1, s_mid = -1;
+// With pictures in between, the clock paces the game and the display only says when it can take another picture. Each is
+// drawn for the moment it appears, so any refresh rate works, and a slow graphics card shows fewer pictures, not a slow game.
+#define FIELD_MS (1001.0 / 60)
+static int s_paced; static u64 s_pictures, s_between;
+int gx_paced(void) { return s_paced; }
+static double now_ms(void) { static LARGE_INTEGER f; LARGE_INTEGER t; if (!f.QuadPart) QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return (double)t.QuadPart * 1000 / f.QuadPart; }
+static int s_wide = -1;       // the shape of the picture being shown
+#define SHAPE ((s_wide < 0 ? g_wide : s_wide) ? 16 / 9.0f : 4 / 3.0f)
+// With several displays Windows may refresh a window at another rate than its display's own (and DXGI reports the
+// display's), so go by how often it really takes a picture
+static double s_start, s_last, s_refresh, s_step, s_count0; static u32 s_count; static int s_iv, s_step_shown;
+// Settings changed during play. They take hold here, between two pictures
+int g_want_scale, g_want_fps = -1, g_want_textures = -1;
+static void new_settings(void) {
+    int n; if ((n = g_want_scale)) { g_want_scale = 0; r_set_scale(n); sm_reset(); }
+    if ((n = g_want_fps) >= 0) { g_want_fps = -1; g_smooth = n > 60 ? n : 0; s_count = 0; sm_reset(); }
+    if ((n = g_want_textures) >= 0) { g_want_textures = -1; if (n != g_textures_on) { g_textures_on = n; tex_forget(); sm_reset(); } }
+}
+static void smooth_start(int hz) {
+    static int was; if (hz != was) { was = hz; s_refresh = 1000.0 / hz; s_count = 0; }
+    int iv = (int)(1000.0 / s_refresh / g_smooth + 0.5); if (iv < 1) iv = 1; if (iv != s_iv) s_count = 0; s_iv = iv;
+    double t = now_ms(); s_step = s_refresh * iv; s_step_shown = 0;
+    if (t - s_start > 4 * FIELD_MS || s_start - t > 4 * FIELD_MS) s_start = t;       // first field, or the game was held up
+}
+// Called when the display can take a picture; -> 1 when this field has had its share
+int draw_present_step(void) {
+    double now = now_ms(), due = s_last + s_step, t = now;
+    if (fabs(now - due) < s_step + 8) t = due + (now - due) * 0.05;     // pictures appear evenly, whenever this thread wakes up
+    double p = (t - s_start) / FIELD_MS; if (p >= 1 && (s_step_shown || p < 2)) { s_start += FIELD_MS; return 1; }
+    // A picture stays until the next one, so it shows where things are at the end of its time
+    double at = (p < 0 ? 0 : p) + s_step / FIELD_MS; int m = p < 1 ? sm_between(at > 1 ? 1 : (float)at) : -1; r_present(m > 0 ? m : s_shown, SHAPE, s_iv); s_step_shown = 1; s_pictures++;
+    if (now - s_last > 50) s_count = 0; s_last = t; if (p < 1) s_between += m > 0;
+    if (g_occluded) { s_paced = 0; return 1; }
+    if (!s_count++) s_count0 = now;
+    else if (now - s_count0 > 1000) {
+        double r = (now - s_count0) / (s_count - 1) / s_iv; s_count = 0;
+        if (r > 2 && r < 21) { if (fabs(r - s_refresh) > s_refresh * 0.1) rt_log("display: takes a picture %.0f times a second", 1000 / r); s_refresh = r; }
+    }
+    if (p >= 1) s_start += FIELD_MS; return p >= 1;
+}
+static int present_all(void) {
+    const float A = SHAPE; int hz = r_refresh(); s_paced = 0; s_mid = -1; sm_show(s_shown);
+    if (g_smooth && hz == 0) { int m = sm_between(0.5f); if (m > 0) { s_mid = m; r_present(m, A, 0); } }        // hidden test run
+    if (g_smooth && !g_fast && !g_occluded && hz >= 50) { s_paced = 1; smooth_start(hz); return 1; }
+    r_wait(); r_present(s_shown, A, g_fast ? 0 : r_vsync_interval()); return 0;
+}
+int draw_init(void* hwnd) { boot_begin(hwnd || getenv("JN_BOOTSHOTS")); tex_init(); { const char* e = getenv("JN_FPS"); int n = e ? atoi(e) : 0; g_smooth = n > 60 ? n : 0; } s_cullmap = getenv("JN_CULL"); s_noacmp = getenv("JN_NOACMP") != NULL;
     s_v = malloc(MAXV * sizeof *s_v); s_i = malloc(MAXV * 6);
     for (int i = 0; i < 4; i++) { s_bp[0xF6 + i * 2] = 4; s_bp[0xF7 + i * 2] = 14; }
-    return r_init(hwnd);
+    int ok = r_init(hwnd); if (ok) { jimmy_init(); outside_init(); } return ok;
 }
-void gx_shutdown(void) { r_shutdown(); }
+void draw_shutdown(void) { movie_shutdown(); r_shutdown(); }
 void gx_resize(void) { r_resize(); }
-void gx_present(u32 xfb, int w, int h) {
-    flush();
+int draw_present(u32 xfb, int w, int h) {         // -> 0 when draw_present_step has more to show
+    flush(); new_settings(); if (!menu_paused()) s_wide = g_wide;
     static int cpu_tex = -1; static u32* px;
+    if (s_draws > s_draws_before) { s_busy = (u32)(s_draws - s_draws_before); s_draws_before = s_draws; }
     s_shown = xfb ? tex_find_valid_copy(xfb) : -1;
     if (xfb && s_shown < 0 && w > 0 && w <= 720 && h > 0 && h <= 576 && ram_ok(xfb, (u32)(w * h * 2))) {
         // Drawn by the CPU (movies): convert the YUV display buffer.
+        int big; if (movie_frame(ram_ptr(xfb), w, h, &big)) { s_shown = big; goto show; }
         if (!px) px = malloc(720 * 576 * 4);
         const u8* s = ram_ptr(xfb);
         for (int i = 0; i < w * h; i += 2, s += 4) {
@@ -483,11 +680,14 @@ void gx_present(u32 xfb, int w, int h) {
         if (cpu_tex > 0) r_tex_free(cpu_tex);
         const u32* l = px; s_shown = cpu_tex = r_tex_create(w, h, 1, &l);
     }
-    r_present(s_shown, 4.0f / 3.0f);
-    tex_new_frame();
+show:;
+    if (boot_active()) r_boot_look(s_shown);
+    int more = present_all(); tex_new_frame(); return !more;
 }
-void gx_capture(const char* path) { if (s_shown >= 0) r_capture(s_shown, path); }
+void draw_boot_idle(void) { r_wait(); r_present(s_shown, SHAPE, 1); }       // nothing comes from the game: go on with the boot animation
+void draw_capture_between(const char* path) { if (s_mid >= 0) r_capture(s_mid, path); }
+void draw_capture(const char* path) { if (s_shown >= 0) r_capture(s_shown, path); }
 u32 gx_peek(u32 a) { static int w; if (w++ < 5) rt_log("gx: EFB peek %08X", a); return (a >> 22 & 1) ? 0xFFFFFF : 0; }
 void gx_stats(void) {
     if (g_verbose) for (int i = 0; i < s_nmode; i++) rt_log("  mode z=%02X blend=%04X cull=%u acmp=%06X vcd=%05X/%04X: %u draws, %u triangles", s_mode[i].z, s_mode[i].blend, s_mode[i].gen, s_mode[i].acmp, s_mode[i].vlo, s_mode[i].vhi, s_mode[i].draws, s_mode[i].idx);
-    rt_log("gx: %llu primitives, %llu vertices, %llu draws, %u copies", s_prims, s_verts, s_draws, s_copies); }
+    rt_log("gx: %llu primitives, %llu vertices, %llu draws, %u copies", s_prims, s_verts, s_draws, s_copies); sm_stats(); jimmy_stats(); outside_stats(); motion_stats(); if (s_st_held) rt_log("glass: %llu drawn after the solid things; %llu solid ones came after the shadows", s_st_held, s_st_late); if (s_pictures) rt_log("smooth: %llu pictures shown, %llu of them in between", s_pictures, s_between); }

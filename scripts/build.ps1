@@ -4,7 +4,7 @@ Makes a game from your own disc: recompiles its program with DolRecomp, then com
 
   scripts\build.ps1 -Disc "Nickelodeon Jimmy Neutron - Boy Genius (USA).rvz" -WorkDir D:\jimmy
 
-Needs Visual Studio 2022 with the C++ workload and "C++ Clang tools". A copy of the repository (not a release)
+Needs Visual Studio 2022 or 2026 with the C++ workload and "C++ Clang tools". A copy of the repository (not a release)
 also needs Git, to fetch DolRecomp. Keep WorkDir outside OneDrive: it holds about 2 GB.
 Lines that start with STEP: and ERROR: are read by the launcher.
 #>
@@ -22,7 +22,7 @@ New-Item -ItemType Directory -Force $WorkDir | Out-Null
 $WorkDir = (Resolve-Path $WorkDir).Path
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $vs = if (Test-Path $vswhere) { & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath }
-if (-not $vs) { throw 'Visual Studio 2022 is needed to build, with "Desktop development with C++" and "C++ Clang tools for Windows". It is free: visualstudio.microsoft.com' }
+if (-not $vs) { throw 'Visual Studio 2022 or 2026 is needed to build, with "Desktop development with C++" and "C++ Clang tools for Windows". It is free: visualstudio.microsoft.com' }
 
 # Runs a command line inside the Visual Studio x64 environment
 function Invoke-Vs([string]$Line) {

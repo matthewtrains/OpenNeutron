@@ -13,3 +13,9 @@ void audio_shutdown(void) {}
 int audio_queued_ms(void) { return 0; }
 void input_poll(int c, PadState* o) { o->connected = c == 0; o->sx = o->sy = o->cx = o->cy = 128; }
 int input_script(const char* p) { (void)p; return 1; }
+void input_rumble(int chan, int on) { (void)chan; (void)on; }
+void input_shutdown(void) {}
+int input_show_buttons(const char* which) { (void)which; return 1; }
+int g_mute, g_no_rumble;
+
+int g_volume, g_paused, g_invert_x, g_invert_y, g_mouse_speed; int input_device(void) { return 0; } const char* input_shown(void) { return "auto"; } u32 input_menu(void) { return 0; } void input_wait_release(void) {}

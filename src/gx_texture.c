@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-typedef struct { u32 addr, bytes, key; u64 hash, tlhash; int id, w, h, levels; u32 frame, gen; } Tex;
+typedef struct { u32 addr, bytes, key; u64 hash, tlhash; int id, w, h, levels, icons; u32 frame, gen; } Tex;     // icons: 1 + the device its button pictures are for
 typedef struct { u32 addr, bytes; u64 hash; int id; u32 frame, gen; } Copy;
 #define NTEX 2048
 #define NCOPY 96
@@ -109,7 +109,7 @@ static void list_pack(void) {      // what there is, so that nothing is looked u
     } while (FindNextFileA(h, &d));
     FindClose(h); qsort(s_have, s_nhave, 8, by_value); rt_log("textures: %d sharper ones", s_nhave);
 }
-void tex_init(void) { s_pack = getenv("JN_TEXTURES"); s_dump = getenv("JN_TEXDUMP"); if (s_pack && !*s_pack) s_pack = NULL; if (s_dump && !*s_dump) s_dump = NULL; if (s_pack) list_pack(); }
+void tex_init(void) { s_pack = getenv("JN_TEXTURES"); s_dump = getenv("JN_TEXDUMP"); if (s_pack && !*s_pack) s_pack = NULL; if (s_dump && !*s_dump) s_dump = NULL; if (s_pack) list_pack(); movie_init(); }
 static u64 picture_hash(const u32* px, int w, int h) { return hash((const u8*)px, (u32)w * h * 4) ^ ((u64)w << 16 | (u64)h); }
 static void dump_picture(u64 id, const u32* px, int w, int h) {
     char p[600]; snprintf(p, sizeof p, "%s/%016llx.tex", s_dump, (unsigned long long)id);
@@ -117,7 +117,21 @@ static void dump_picture(u64 id, const u32* px, int w, int h) {
     if (!(f = fopen(p, "wb"))) return;
     u32 hd[4] = {0x58544E4F, (u32)w, (u32)h, 1}; fwrite(hd, 4, 4, f); fwrite(px, 4, (size_t)w * h, f); fclose(f);
 }
-static int load_sharper(u64 id, int w, int h) {   // -> texture, or 0 when there is no usable copy
+u32* buttons_replace(const u32* px, int w, int h, u64 id, const u32* sharp, int sw, int sh, int* ow, int* oh);
+static int with_buttons(u32* d, int w, int h) {    // -> texture, with smaller levels made here
+    const u32* lv[4] = {d}; int n = 1;
+    for (int a = w, b = h; n < 4 && a > 8 && b > 8; n++) {
+        const u32* s = lv[n - 1]; int A = a / 2, B = b / 2; u32* t = malloc((size_t)A * B * 4); if (!t) break;
+        for (int y = 0; y < B; y++) for (int x = 0; x < A; x++) {
+            u32 p[4] = {s[y * 2 * a + x * 2], s[y * 2 * a + x * 2 + 1], s[(y * 2 + 1) * a + x * 2], s[(y * 2 + 1) * a + x * 2 + 1]}, c[3] = {0}, m = 0, o = 0;
+            for (int i = 0; i < 4; i++) { u32 k = p[i] >> 24; o += k; k = k * 64 + 1; m += k; for (int q = 0; q < 3; q++) c[q] += k * (p[i] >> (q * 8) & 255); }
+            t[y * A + x] = c[0] / m | c[1] / m << 8 | c[2] / m << 16 | (o + 2) / 4 << 24;
+        }
+        lv[n] = t; a = A; b = B;
+    }
+    int r = r_tex_create(w, h, n, lv); if (r) r_tex_set_sharp(r); for (int i = 1; i < n; i++) free((void*)lv[i]); return r;
+}
+static int load_sharper(u64 id, int w, int h, const u32* px, int* icons) {   // -> texture, or 0 when there is no usable copy
     if (!bsearch(&id, s_have, s_nhave, 8, by_value)) return 0;
     char p[600]; snprintf(p, sizeof p, "%s/%016llx.tex", s_pack, (unsigned long long)id);
     FILE* f = fopen(p, "rb"); if (!f) return 0;
@@ -127,11 +141,24 @@ static int load_sharper(u64 id, int w, int h) {   // -> texture, or 0 when there
         u32* d = malloc(n * 4); const u32* lv[14];
         if (d && fread(d, 4, n, f) == n) {
             n = 0; for (u32 i = 0; i < hd[3]; i++) { lv[i] = d + n; n += (size_t)(hd[1] >> i ? hd[1] >> i : 1) * (hd[2] >> i ? hd[2] >> i : 1); }
-            r = r_tex_create((int)hd[1], (int)hd[2], (int)hd[3], lv); if (r) r_tex_set_sharp(r);
+            int bw, bh; u32* b = buttons_replace(px, w, h, id, d, (int)hd[1], (int)hd[2], &bw, &bh);
+            if (b) { r = with_buttons(b, bw, bh); free(b); *icons = 1; }
+            else { r = r_tex_create((int)hd[1], (int)hd[2], (int)hd[3], lv); if (r) r_tex_set_sharp(r); }
         }
         free(d);
     }
     fclose(f); return r;
+}
+
+// The sharper copy of a picture from a folder that is not the game's own. -> texture, or 0
+int tex_from_folder(const char* dir, const u32* px, int w, int h) {
+    char p[600]; snprintf(p, sizeof p, "%s/%016llx.tex", dir, (unsigned long long)picture_hash(px, w, h)); FILE* f = fopen(p, "rb"); if (!f) return 0;
+    u32 hd[4], *d = NULL; int r = 0; const u32* lv[14]; size_t n = 0;
+    if (fread(hd, 4, 4, f) == 4 && hd[0] == 0x58544E4F && hd[1] && hd[1] <= 8192 && hd[2] && hd[2] <= 8192 && hd[3] && hd[3] <= 14) {
+        for (u32 i = 0; i < hd[3]; i++) n += (size_t)(hd[1] >> i ? hd[1] >> i : 1) * (hd[2] >> i ? hd[2] >> i : 1); d = malloc(n * 4);
+        if (d && fread(d, 4, n, f) == n) { n = 0; for (u32 i = 0; i < hd[3]; i++) { lv[i] = d + n; n += (size_t)(hd[1] >> i ? hd[1] >> i : 1) * (hd[2] >> i ? hd[2] >> i : 1); } r = r_tex_create((int)hd[1], (int)hd[2], (int)hd[3], lv); }
+    }
+    free(d); fclose(f); return r;
 }
 
 // Writes a texture stored in the game's files the way tex_bind would know it
@@ -141,6 +168,8 @@ void tex_export(const char* dir, const u8* raw, int w, int h, int f, const u8* t
     s_dump = dir; dump_picture(picture_hash(px, w, h), px, w, h); s_dump = NULL; free(px);
 }
 
+static u64 s_picture[8192]; u64 tex_picture(int id) { return id > 0 && id < 8192 ? s_picture[id] : 0; }
+int g_textures_on = 1; void tex_forget(void) { for (int i = 0; i < NTEX; i++) if (s_tex[i].bytes) { r_tex_free(s_tex[i].id); s_tex[i] = (Tex){0}; } }      // all are made again
 int tex_bind(u32 addr, int w, int h, int f, u32 tlo, int tf, int levels) {
     addr &= 0x01FFFFFF;
     for (int i = 0; i < s_ncopy; i++) {
@@ -157,6 +186,7 @@ int tex_bind(u32 addr, int w, int h, int f, u32 tlo, int tf, int levels) {
     for (int k = 0; k < 16; k++) {
         Tex* e = &s_tex[(slot + k) % NTEX];
         if (e->bytes && e->addr == addr && e->key == key) {
+            if (e->icons && e->icons != input_device() + 1) { vic = e; break; }     // now another controller is used
             if (e->gen == s_gen && !isp) { e->frame = s_frame; return e->id; }
             if (!hashed) { hh = hash(ram_ptr(addr), bytes); th = isp ? hash(tl, pn) : 0; hashed = 1; }
             if (e->hash == hh && e->tlhash == th) { e->gen = s_gen; e->frame = s_frame; return e->id; }
@@ -165,12 +195,16 @@ int tex_bind(u32 addr, int w, int h, int f, u32 tlo, int tf, int levels) {
     }
     if (!hashed) { hh = hash(ram_ptr(addr), bytes); th = isp ? hash(tl, pn) : 0; }
     t = vic; if (t->bytes) r_tex_free(t->id);
+    if (f == 1 && levels == 1) { int id = movie_texture(ram_ptr(addr), w, h); if (id) { *t = (Tex){addr, bytes, key, hh, th, id, w, h, 1, 0, s_frame, s_gen}; return id; } }
     u32* px[12]; const u8* s = ram_ptr(addr);
     for (int i = 0, a = w, b = h; i < levels; i++) { px[i] = malloc((size_t)a * b * 4); decode(s, a, b, f, tl, tf, px[i]); s += tex_size(a, b, f); a = a > 1 ? a / 2 : 1; b = b > 1 ? b / 2 : 1; }
-    int id = 0;
-    if (s_pack || s_dump) { u64 ph = picture_hash(px[0], w, h); if (s_dump) dump_picture(ph, px[0], w, h); if (s_pack) id = load_sharper(ph, w, h); }
+    int id = 0, icons = 0; u64 ph = picture_hash(px[0], w, h);
+    if (s_dump) dump_picture(ph, px[0], w, h);
+    if (s_pack && g_textures_on) id = load_sharper(ph, w, h, px[0], &icons);
+    if (!id) { int bw, bh; u32* b = buttons_replace(px[0], w, h, ph, NULL, 0, 0, &bw, &bh); if (b) { id = with_buttons(b, bw, bh); free(b); icons = 1; } }
+    if (icons) icons = input_device() + 1;
     if (!id) id = r_tex_create(w, h, levels, (const u32* const*)px);
-    *t = (Tex){addr, bytes, key, hh, th, id, w, h, levels, s_frame, s_gen};
+    *t = (Tex){addr, bytes, key, hh, th, id, w, h, levels, icons, s_frame, s_gen}; if (id > 0 && id < 8192) s_picture[id] = ph;
     for (int i = 0; i < levels; i++) free(px[i]);
     return t->id;
 }

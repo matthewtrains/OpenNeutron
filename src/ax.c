@@ -60,6 +60,7 @@ static void voice(u16* p, u32 addr) {
         u16 ctrl = p[P_MIXCTRL]; u32 on = 0x3;      // main left and right are always mixed
         if (ctrl & 1) on |= 0x0C; if (ctrl & 2) on |= 0x30;
         if (ctrl & 4) on |= 0x80 | ((ctrl & 1) ? 0x100 : 0) | ((ctrl & 2) ? 0x40 : 0);
+        int say = v.fmt == 0 && speech_voice(&p[P_ADPCM]); s16 said[32];
         u16 ve = p[P_VE]; s16 vd = (s16)p[P_VE + 1]; s32 last[9] = {0};
         for (int i = 0; i < 32; i++) {
             frac += ratio;
@@ -70,13 +71,14 @@ static void voice(u16* p, u32 addr) {
                 float t = frac / 65536.0f, a = h[0], b = h[1], c = h[2], d = h[3];
                 s = clamp16((s32)(b + 0.5f * t * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)))));
             }
-            s = (s * (s32)ve) >> 15; ve = (u16)(ve + vd);
+            s = (s * (s32)ve) >> 15; ve = (u16)(ve + vd); said[i] = (s16)s;
             for (int m = 0; m < 9; m++) if (on >> m & 1) {
                 u16* mx = &p[P_MIX + m * 2]; s32 o = (s * (s32)mx[0]) >> 15;
                 if (ctrl & 8) mx[0] = (u16)(mx[0] + mx[1]);
                 s_b[dest[m]][ms * 32 + i] += o; last[m] = o;
             }
         }
+        if (say) speech_sound(said, 32);
         for (int m = 0; m < 9; m++) p[P_DPOP + dpop[m]] = (u16)clamp16(last[m]);
         p[P_VE] = ve; p[P_ADDR + 6] = (u16)(v.cur >> 16); p[P_ADDR + 7] = (u16)v.cur;
         p[P_ADPCM + 18] = (u16)v.y1; p[P_ADPCM + 19] = (u16)v.y2; p[P_SRC + 2] = (u16)frac;

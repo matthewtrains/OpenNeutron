@@ -60,6 +60,12 @@ static void overlay(u32 off, u8* dst, u32 len, const u8* src, u32 soff, u32 slen
     if (a < b) memcpy(dst + (a - off), src + (a - soff), b - a);
 }
 
+const char* disc_root(void) { return s_root; }
+int disc_find(const char* path, u32* off, u32* len) {
+    for (u32 i = 0; i < s_count; i++) if (!_stricmp(s_ent[i].path, path)) { *off = s_ent[i].off; *len = s_ent[i].len; return 1; }
+    return 0;
+}
+
 int disc_read(u32 off, u8* dst, u32 len) {
     memset(dst, 0, len);
     overlay(off, dst, len, s_boot, 0, sizeof s_boot);
@@ -77,8 +83,11 @@ int disc_read(u32 off, u8* dst, u32 len) {
             if (!e->f) { rt_log("error: cannot open %s", p); return 0; }
             if (g_verbose) rt_log("disc: open %s", e->path);
         }
+        boot_file(e->path); outside_file(e->path);
+        movie_opened(e->path, a - e->off);
         _fseeki64(e->f, a - e->off, SEEK_SET);
         if (fread(dst + (a - off), 1, b - a, e->f) != b - a) return 0;
+        hints_read(e->path, a - e->off, dst + (a - off), b - a);
     }
     return 1;
 }

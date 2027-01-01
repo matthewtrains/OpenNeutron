@@ -14,8 +14,9 @@ static u32 s_line;                  // 0..524 across both fields
 static u64 s_line_start;
 u32 g_vi_fields;
 #define LINES 525
+#define TOP_BLANK 10
 #define LINE_CYCLES (CPU_HZ * 1001 / 30000 / LINES)
-void host_field(u32 xfb, int w, int h);
+void host_field(void); void host_picture(u32 xfb, int w, int h); extern u32 g_copy_n, g_copy_to;
 
 static void vi_update_int(void) {
     int on = 0;
@@ -26,6 +27,14 @@ static u32 vi_fb(int r) {
     u32 v = (u32)s_vi[r / 2] << 16 | s_vi[r / 2 + 1], a = v & 0xFFFFFF;
     return (v & 0x10000000) ? a << 5 : a;
 }
+// The console shows a finished picture from the next field on. That is a whole field after it could be seen, so it is shown at
+// once here, and kept until the game has switched to it too.
+static u32 newest(u32 fb) {
+    static u32 seen, early; static int left;
+    if (g_copy_n != seen) { seen = g_copy_n; early = g_copy_to; left = 6; }
+    if (early && (fb == early || !left--)) early = 0;
+    return early ? early : fb;
+}
 static void vi_line(void) {
     s_line = (s_line + 1) % LINES;
     s_line_start += LINE_CYCLES;
@@ -35,11 +44,12 @@ static void vi_line(void) {
         if ((*hi & 0x1000) && (*hi & 0x7FF) == s_line + 1) *hi |= 0x8000;
     }
     vi_update_int();
-    if (s_line == 0 || s_line == 263) {
-        g_vi_fields++;
+    if (s_line == TOP_BLANK || s_line == 263 + TOP_BLANK) { g_vi_fields++; host_field(); }
+    // The picture goes out, and real time is waited for, right before the controllers are read (line 246) and the game takes
+    // that up for its next picture. Anywhere else, what the player does would lie around for up to a field.
+    if (s_line == 243 || s_line == 263 + 243) {
         int lines = (s_vi[0] >> 4) & 0x3FF, prog = (s_vi[1] >> 2) & 1;
-        u32 fb = vi_fb(0x1C);
-        host_field((s_vi[1] & 1) ? fb : 0, (s_vi[0x48 / 2] >> 8 & 0x7F) * 16, prog ? lines : lines * 2);
+        host_picture((s_vi[1] & 1) ? newest(vi_fb(0x1C)) : 0, (s_vi[0x48 / 2] >> 8 & 0x7F) * 16, prog ? lines : lines * 2);
     }
 }
 
@@ -48,9 +58,21 @@ static u16 s_cp[0x40]; static u16 s_pe[8];
 u8 g_gather[64]; int g_gather_n;
 static u32 cp32(int r) { return (u32)s_cp[r / 2 + 1] << 16 | s_cp[r / 2]; }
 static void cp32w(int r, u32 v) { s_cp[r / 2] = (u16)v; s_cp[r / 2 + 1] = (u16)(v >> 16); }
-static u8 s_linear[0x20000]; static u32 s_linear_n;
+static u8 s_linear[0x800000];      // one shape can have 65535 corners
+static u32 s_linear_n;
 static int s_in_cp;
 
+// The queue warns the game when it is nearly full (it then stops the thread that draws) and when it has room again.
+// That matters while drawing is held at a breakpoint: without the warning, unread commands are written over.
+static int cp_status(void) {
+    u32 dist = cp32(0x30);
+    return (s_cp[0] & 0x10) | (dist > cp32(0x28) ? 1 : 0) | (dist < cp32(0x2C) ? 2 : 0) | (dist < 32 ? 0x0C : 0);
+}
+static void cp_update_int(void) {
+    int sr = cp_status(), cr = s_cp[1], was = pi_pending();
+    pi_set(INT_CP, ((sr & 0x10) && (cr & 0x20)) || ((sr & 1) && (cr & 4)) || ((sr & 2) && (cr & 8)));
+    if ((sr & 1) && !was && pi_pending()) cpu_interrupt_soon();
+}
 static void cp_run(void) {
     if (s_in_cp) return;
     s_in_cp = 1;
@@ -58,7 +80,7 @@ static void cp_run(void) {
         u32 dist = cp32(0x30); if (dist < 32) break;
         u32 rp = cp32(0x38);
         if ((s_cp[1] & 2) && rp == cp32(0x3C)) {
-            if (!(s_cp[0] & 0x10)) { s_cp[0] |= 0x10; if (s_cp[1] & 0x20) pi_set(INT_CP, 1); }
+            s_cp[0] |= 0x10;
             break;
         }
         if (s_linear_n + 32 > sizeof s_linear) { rt_log("gx: command stream stuck, dropping %u bytes", s_linear_n); s_linear_n = 0; }
@@ -68,7 +90,7 @@ static void cp_run(void) {
         u32 used = gx_run(s_linear, s_linear_n);
         if (used) { memmove(s_linear, s_linear + used, s_linear_n - used); s_linear_n -= used; }
     }
-    s_in_cp = 0;
+    s_in_cp = 0; cp_update_int();
 }
 
 static void gather_burst(void) {
@@ -224,7 +246,7 @@ static u32 rd16(u32 a) {
     switch (a >> 8) {
     case 0x00: {
         u32 r = a & 0x7F;
-        if (r == 0) return s_cp[0] | (cp32(0x30) < 32 ? 0x0C : 0);
+        if (r == 0) { gx_sync(); return cp_status(); }
         return s_cp[r / 2]; }
     case 0x10: return a == 0x100A || a <= 0x100E ? s_pe[(a & 0xF) / 2] : 0;
     case 0x20: {
@@ -259,10 +281,10 @@ static void wr16(u32 a, u16 v) {
         if (r == 4) { return; }
         if (r == 2) {
             s_cp[1] = v;
-            if (!(v & 0x20) || !(v & 2)) { s_cp[0] &= ~0x10; pi_set(INT_CP, 0); }
+            if (!(v & 0x20) || !(v & 2)) s_cp[0] &= ~0x10;
             cp_run(); return;
         }
-        s_cp[r / 2] = (r >= 0x20 && !(r & 2)) ? v & 0xFFE0 : v; return; }
+        s_cp[r / 2] = (r >= 0x20 && !(r & 2)) ? v & 0xFFE0 : v; if (r >= 0x20) cp_update_int(); return; }
     case 0x10:
         if (a == 0x100A) { u16 k = s_pe[5] & 12 & ~v; s_pe[5] = (v & 3) | k; pe_update(); }
         else if (a < 0x1010) s_pe[(a & 0xF) / 2] = v;
@@ -360,7 +382,7 @@ void hw_write(u32 ea, u32 v, int size) {
             if (v & 1) ev_in(EV_SI, 20000);
             si_update();
         } else if (r == 14) { s_si[14] &= ~(v & 0x0F0F0F0Fu); si_update(); }
-        else s_si[r] = v;
+        else { s_si[r] = v; if (r < 12 && r % 3 == 0 && (v >> 16 & 0xFF) == 0x40) input_rumble((int)r / 3, (v & 3) == 1); }
         return;
     }
     if (a >= 0x6800 && a < 0x683C) {

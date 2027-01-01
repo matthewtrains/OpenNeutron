@@ -15,7 +15,8 @@ extern int g_verbose;
 extern volatile int g_quit;
 
 void rt_log(const char* fmt, ...);
-u64 rt_cycles(void);            // guest cycles since boot
+u64 rt_cycles(void);
+void cpu_interrupt_soon(void);            // guest cycles since boot
 void rt_request_resched(void);  // end the current slice early
 
 static inline u8* ram_ptr(u32 addr) { return g_cpu.ram + (addr & 0x01FFFFFFu); }
@@ -53,10 +54,18 @@ extern u32 g_vi_fields;
 // Disc
 int disc_open(const char* root);
 int disc_read(u32 offset, u8* dst, u32 len);
+const char* disc_root(void);
+// What the game is doing, for the boot animation (src/boot.cpp). From any thread; the text has to stay, like a literal does.
+void boot_status(const char* text);
+void boot_file(const char* path);
+void outside_file(const char* path);   // outside.c
+void movie_opened(const char* path, u32 off);      // the game reads this part of a file (src/movie.cpp)
+int disc_find(const char* path, u32* offset, u32* len);
 u32 disc_boot(void);
 
 // EXI devices
-void exi_init(const char* save_dir);
+int exi_init(const char* dir);
+void exi_field(void); int exi_card_busy(void);
 void exi_select(int chan, int cs);
 u32 exi_imm(int chan, int cs, u32 data, int len, int rw);
 void exi_dma(int chan, int cs, u8* mem, u32 len, int write);
@@ -82,13 +91,42 @@ int audio_queued_ms(void);
 typedef struct { u16 buttons; u8 sx, sy, cx, cy, lt, rt; int connected; } PadState;
 int input_script(const char* path);
 void input_poll(int chan, PadState* out);
+void input_rumble(int chan, int on);
+void input_shutdown(void);
+int input_device(void);          // whose buttons to show: 0 keyboard, 1 Xbox, 2 PlayStation, -1 the GameCube's own
+int input_show_buttons(const char* which); const char* input_shown(void);
+u32 input_menu(void); void input_wait_release(void);
+extern int g_invert_x, g_invert_y, g_mouse_speed;      // the camera; percent
+extern int g_no_hints;          // no tutorial messages (hints.c)
+void hints_read(const char* path, u32 at, u8* d, u32 len);
+void hints_field(void);
+extern int g_volume, g_paused;  // percent; g_paused: no sound comes, and that is fine
+extern int g_textures_on, g_movies_on, g_want_scale, g_want_fps, g_want_textures;
+
+// Settings over the game (menu.cpp)
+void menu_init(const char* save_dir);
+int menu_key(int vk);            // -> 1 when it was for the menu
+int menu_is_open(void);
+int menu_paused(void);           // open, and the game stands still. It runs for a moment after a change, to show it
+void menu_mouse(int x, int y, int click);
+int menu_step(void);             // once a field, open or not. -> 1: do not go on with the game yet
+int speech_voice(const u16* coef);
+void speech_sound(const s16* s, int n);
+const char* speech_now(float* open);          // three-letter speaker, or NULL
+u32 jimmy_hook(CPUState* c);
+int jimmy_pc(u32 pc);
+void jimmy_field(void);
 
 // Graphics
 int gx_init(void* hwnd);
 void gx_shutdown(void);
 u32 gx_run(const u8* data, u32 len);   // returns bytes consumed
+void gx_sync(void);                    // until everything so far is drawn
+void gx_rested(double ms);             // time the game spent waiting for the clock
+u32 gx_scan(const u8* d, u32 len, u32* sig, int* nsig, int max); void gx_signal(u32 v); void gx_scan_stats(void);
 void gx_present(u32 xfb_addr, int width, int height);
-void gx_capture(const char* path);
+void gx_rest(void);                   // waits until the last picture has had its time on the display
+void gx_capture(const char* path, const char* between);
 void gx_poke(u32 a, u32 v);
 u32 gx_peek(u32 addr);
 void gx_resize(void);
@@ -96,7 +134,17 @@ void gx_resize(void);
 // Window
 void* window_create(int w, int h, const char* save_dir);
 void window_pump(void);
-int window_focused(void);
+u32 clock_now(void); void cpu_set_clock(u32 seconds);
+void motion_skeleton(u32 hierarchy);
+u32 cpu_call(u32 fn, const u32* args, int n);
+extern int g_shadows;            // soft shadows in the rooms (room_shader.h)
+extern int g_outside;            // the real neighborhood outside the windows (outside.c)
+extern int g_motion;             // smoother body movement (motion.c)
+extern int g_wide;               // 16:9 instead of 4:3
+void cpu_shape_field(void);      // once a field: keeps the status display at the edges
+extern float g_extra;            // 1.35: the game is told that it sees this much more to the sides still, so that nothing appears late when turning
+int window_focused(void); int window_is_full(void); void window_fullscreen(void); void window_toggle_full(void); void window_release_mouse(void); void window_want_mouse(void);
+int window_mouse(int* dx, int* dy, int* click);     // how far it moved since the last call; 0 while it is not the game's
 #ifdef __cplusplus
 }
 #endif

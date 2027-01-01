@@ -14,8 +14,9 @@ const IID IID_IAudioRenderClient = {0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xA
 #define RING 16384                  // stereo frames, power of two
 static s16 s_ring[RING][2]; static volatile LONG s_w, s_r;
 static HANDLE s_thread, s_event; static volatile int s_stop, s_ok; static u32 s_out_rate = 48000; static volatile u32 s_in_rate = 32000;
-static FILE* s_wav; static u32 s_wavn; static u32 s_under;
+int g_mute, g_volume = 100, g_paused; static FILE* s_wav; static u32 s_wavn; static u32 s_under, s_skips;
 
+static volatile int s_target = 26;    // ms of sound kept ready. More when gaps keep coming, slowly less again while all goes well
 int audio_queued_ms(void) { return (int)((u64)(u32)(s_w - s_r) * 1000 / s_in_rate); }
 
 static DWORD WINAPI worker(void* arg) {
@@ -26,18 +27,24 @@ static DWORD WINAPI worker(void* arg) {
         HRESULT hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void**)&en);
         if (SUCCEEDED(hr)) hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev);
         if (SUCCEEDED(hr)) hr = IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&ac);
-        if (SUCCEEDED(hr)) hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK | 0x80000000u /* AUTOCONVERTPCM */ | 0x08000000u /* SRC quality */, 300000, 0, &f, NULL);
+        if (SUCCEEDED(hr)) hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK | 0x80000000u /* AUTOCONVERTPCM */ | 0x08000000u /* SRC quality */, 0 /* the shortest there is */, 0, &f, NULL);
         if (SUCCEEDED(hr)) hr = IAudioClient_SetEventHandle(ac, s_event);
         if (SUCCEEDED(hr)) hr = IAudioClient_GetBufferSize(ac, &size);
         if (SUCCEEDED(hr)) hr = IAudioClient_GetService(ac, &IID_IAudioRenderClient, (void**)&rc);
         if (SUCCEEDED(hr)) hr = IAudioClient_Start(ac);
-        s_ok = SUCCEEDED(hr);
+        s_ok = SUCCEEDED(hr); { static int told; if (s_ok && !told++) rt_log("audio: %.1f ms in Windows, %d ms ready", size * 1000.0 / s_out_rate, s_target); } DWORD calm = GetTickCount();
         while (!s_stop && SUCCEEDED(hr)) {
             WaitForSingleObject(s_event, 100); UINT32 pad; BYTE* d;
             if (FAILED(hr = IAudioClient_GetCurrentPadding(ac, &pad))) break;
             UINT32 n = size - pad; if (!n) continue;
             if (FAILED(hr = IAudioRenderClient_GetBuffer(rc, n, &d))) break;
-            s16* o = (s16*)d; int q = s_w - s_r, target = (int)s_in_rate * 50 / 1000;
+            s16* o = (s16*)d; int q = s_w - s_r, target = (int)s_in_rate * s_target / 1000;
+            if (s_target > 26 && GetTickCount() - calm > 4000) { s_target -= 2; calm = GetTickCount(); }
+            // After a hitch the game catches up, and more is waiting than needed: everything would be heard late. Skip it, with a short fade
+            int fade = (int)s_in_rate / 200, skip = q - target; if (skip > (int)s_in_rate * 30 / 1000 && q > skip + fade) {
+                for (int i = 0; i < fade; i++) for (int c = 0; c < 2; c++) { s16* to = &s_ring[(s_r + skip + i) & (RING - 1)][c]; *to = (s16)((s_ring[(s_r + i) & (RING - 1)][c] * (fade - i) + *to * i) / fade); }
+                InterlockedExchangeAdd(&s_r, skip); q -= skip; s_skips++;
+            }
             if (!primed && q >= target) primed = 1;
             double adj = (double)(q - target) / target * 0.005; if (adj > 0.005) adj = 0.005; if (adj < -0.005) adj = -0.005;
             double step = (double)s_in_rate / s_out_rate * (1 + adj);
@@ -45,17 +52,17 @@ static DWORD WINAPI worker(void* arg) {
                 if (primed) for (pos += step; pos >= 1; pos -= 1) {
                     memmove(h, h + 1, 12);
                     if (s_w - s_r > 0) { memcpy(h[3], s_ring[s_r & (RING - 1)], 4); InterlockedIncrement(&s_r); }
-                    else { h[3][0] = (s16)(h[2][0] * 15 / 16); h[3][1] = (s16)(h[2][1] * 15 / 16); primed = 0; s_under++; }
+                    else { h[3][0] = (s16)(h[2][0] * 15 / 16); h[3][1] = (s16)(h[2][1] * 15 / 16); primed = 0; if (!g_paused) s_under++; if (!g_paused && GetTickCount() - calm < 4000 && s_target < 50) s_target += 6; calm = GetTickCount(); }
                     if (!primed) { pos = 0; break; }
                 }
                 float t = (float)pos;
                 for (int c = 0; c < 2; c++) {
                     float p0 = h[0][c], p1 = h[1][c], p2 = h[2][c], p3 = h[3][c], v = p1 + 0.5f * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0)));
                     if (!primed) { v = 0; h[0][c] = h[1][c] = h[2][c] = h[3][c] = 0; }
-                    o[i * 2 + c] = (s16)(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
+                    v *= g_volume / 100.0f; o[i * 2 + c] = (s16)(v < -32768 ? -32768 : v > 32767 ? 32767 : v);
                 }
             }
-            IAudioRenderClient_ReleaseBuffer(rc, n, 0);
+            IAudioRenderClient_ReleaseBuffer(rc, n, g_mute ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
         }
         s_ok = 0;
         if (rc) IAudioRenderClient_Release(rc); if (ac) { IAudioClient_Stop(ac); IAudioClient_Release(ac); } if (dev) IMMDevice_Release(dev); if (en) IMMDeviceEnumerator_Release(en);
@@ -81,7 +88,7 @@ void audio_push(const u8* p, u32 frames, u32 rate) {
     }
 }
 void audio_shutdown(void) {
-    if (s_thread) { s_stop = 1; SetEvent(s_event); WaitForSingleObject(s_thread, 2000); rt_log("audio: %u underruns", s_under); }
+    if (s_thread) { s_stop = 1; SetEvent(s_event); WaitForSingleObject(s_thread, 2000); rt_log("audio: %u underruns, %u skips, %d ms kept ready at the end", s_under, s_skips, s_target); }
     if (s_wav) {
         u32 b = s_wavn * 4, h[11] = {0x46464952, 36 + b, 0x45564157, 0x20746D66, 16, 0x00020001, s_in_rate, s_in_rate * 4, 0x00100004, 0x61746164, b};
         fseek(s_wav, 0, SEEK_SET); fwrite(h, 4, 11, s_wav); fclose(s_wav);

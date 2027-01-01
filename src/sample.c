@@ -1,7 +1,9 @@
 // Sampling profiler (JN_SAMPLE=<first field>): reports which host functions the main thread spends time in.
 #include "runtime.h"
 #include <windows.h>
+#include <mmsystem.h>
 #include <dbghelp.h>
+#include <stdio.h>
 #include <stdlib.h>
 #define MAXS 60000
 static DWORD64 s_rip[MAXS]; static u32 s_pc[MAXS]; static volatile LONG s_n, s_stop; static HANDLE s_main, s_thr; static u32 s_from;

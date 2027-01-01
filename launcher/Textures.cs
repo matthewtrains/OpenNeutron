@@ -13,11 +13,14 @@ using System.Threading.Tasks;
 class Textures
 {
     const int S = 4, Pad = 16; const uint Magic = 0x58544E4F; const string Sharp = "realesrgan-x4plus", Soft = "realesr-animevideov3";
-    public const string Made = "3";      // raise it when the results change, so that they are made again
+    public const string Made = "4";      // raise it when the results change, so that they are made again
     class Pic { public int W, H; public byte[] P; public int At(int x, int y) { return (y * W + x) * 4; } }   // RGBA
 
     public static string Dir(string game) { return Path.Combine(game, "textures"); }
     public static bool Ready(string game) { string f = Path.Combine(Dir(game), "made.txt"); return File.Exists(f) && File.ReadAllText(f).Trim() == Made; }
+
+    // Made before rough surfaces got their finer grain (3): that is added in seconds, without the upscaler
+    public static bool Old(string game) { string f = Path.Combine(Dir(game), "made.txt"); return File.Exists(f) && File.ReadAllText(f).Trim() == "3"; }
 
     readonly string game, exe, disc, tool; readonly Action<string, double> say; readonly Action<Process> started;
     public Textures(string game, string exe, string disc, string tool, Action<string, double> say, Action<Process> started) { this.game = game; this.exe = exe; this.disc = disc; this.tool = tool; this.say = say; this.started = started; }
@@ -36,6 +39,7 @@ class Textures
         Directory.CreateDirectory(into); Directory.CreateDirectory(ready);
         say("Reading the textures from your disc files", -1);
         string bad = Run(exe, "--disc \"" + disc + "\" --extract-textures \"" + src + "\"", null); if (bad != null) throw new Exception("The game's textures could not be read: " + bad);
+        if (Old(game)) { Refine(src, ready, dir); Directory.Delete(work, true); return; }
         var ids = Directory.GetFiles(src, "*.tex").Select(Path.GetFileNameWithoutExtension).ToArray(); int done = 0, pics = 0; var many = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(2, Math.Min(8, Environment.ProcessorCount / 2)) };
         Parallel.ForEach(ids, many, id =>
         {
@@ -57,6 +61,18 @@ class Textures
         File.WriteAllText(Path.Combine(ready, "made.txt"), Made); if (Directory.Exists(dir)) Directory.Delete(dir, true); Directory.Move(ready, dir); Directory.Delete(work, true);
     }
 
+    void Refine(string src, string ready, string dir)
+    {
+        var files = Directory.GetFiles(src, "*.tex"); int done = 0;
+        Parallel.ForEach(files, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(2, Math.Min(8, Environment.ProcessorCount / 2)) }, f =>
+        {
+            string name = Path.GetFileName(f), was = Path.Combine(dir, name); if (File.Exists(was)) { Pic t = Load(f), r = Load(was), o = Rough(t, r); if (o != r) Write(o, Path.Combine(ready, name)); }
+            int n = System.Threading.Interlocked.Increment(ref done); if (n % 20 == 0) say("Adding detail to walls and floors", (double)n / files.Length);
+        });
+        foreach (var f in Directory.GetFiles(ready)) { string to = Path.Combine(dir, Path.GetFileName(f)); File.Delete(to); File.Move(f, to); }
+        File.WriteAllText(Path.Combine(dir, "made.txt"), Made); Directory.Delete(ready, true);
+    }
+
     static void Finish(string id, Pic t, string into, string soft, string sharp, string file)
     {
         var small = Open(Path.Combine(into, id + ".png")); var a = Open(Path.Combine(soft, id + ".png")); var b = Open(Path.Combine(sharp, id + ".png"));
@@ -66,6 +82,10 @@ class Textures
         var r = new Pic { W = t.W * S, H = t.H * S, P = new byte[t.W * t.H * S * S * 4] }; Pic m = SeeThrough(t) ? Open(Path.Combine(sharp, id + ".a.png")) : null;
         for (int y = 0; y < r.H; y++) for (int x = 0; x < r.W; x++) { int s = b.At(x + Pad * S, y + Pad * S), d = r.At(x, y); r.P[d] = b.P[s]; r.P[d + 1] = b.P[s + 1]; r.P[d + 2] = b.P[s + 2]; int v = m == null ? 255 : m.P[s]; r.P[d + 3] = (byte)(v >= 250 ? 255 : v <= 5 ? 0 : v); }
         if (m != null && Lettering(t)) Outline(r);
+        Write(Rough(t, r), file);
+    }
+    static void Write(Pic r, string file)
+    {
         using (var f = new BinaryWriter(new BufferedStream(File.Create(file), 1 << 20)))
         {
             var levels = new List<Pic>(); for (var q = r; ; q = Half(q)) { levels.Add(q); if (q.W <= 4 || q.H <= 4) break; }
@@ -100,6 +120,53 @@ class Textures
             for (int v = -2; v <= 2 && !near; v++) for (int u = -2; u <= 2 && !near; u++) { int X = x + u, Y = y + v; if (u * u + v * v > 4 || X < 0 || Y < 0 || X >= w || Y >= h) continue; int id = letter[Y * w + X]; near = id != 0 && x >= left[id] && y >= top[id]; }
             r.P[i] = r.P[i + 1] = r.P[i + 2] = 0; r.P[i + 3] = (byte)(near ? 8 : 0);
         }
+    }
+
+    // Walls, floors and ground are small pictures stretched over a large area, and no upscaler can know what is between their
+    // pixels. Rough surfaces look alike at every size, so the finer grain is made from their own: patches of it, picked at random,
+    // two, four and eight times smaller, as strong in each place as the original grain is there. Works for textures that repeat.
+    static double[] Grain(Pic t, out double[] strength)     // brightness against the surroundings, and how much of that there is around each pixel
+    {
+        int w = t.W, h = t.H; var l = new double[w * h]; for (int i = 0; i < l.Length; i++) l[i] = (t.P[i * 4] * 3 + t.P[i * 4 + 1] * 6 + t.P[i * 4 + 2]) / 10.0;
+        var g = new double[w * h]; var e = new double[w * h];
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { double m = 0; for (int v = -1; v < 2; v++) for (int u = -1; u < 2; u++) m += l[(y + v + h) % h * w + (x + u + w) % w] * (2 - Math.Abs(u)) * (2 - Math.Abs(v)) / 16; g[y * w + x] = (l[y * w + x] - m) / (m + 12); }
+        // Outlines and letters are not grain: they stand out from what is usual in the picture, and are left out with what is next to them
+        var by = g.Select(q => Math.Abs(q)).OrderBy(q => q).ToArray(); double usual = by[g.Length / 2] + 1e-6, much = 3.2 * usual; var raw = (double[])g.Clone();
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { double top = 0; for (int v = -1; v < 2; v++) for (int u = -1; u < 2; u++) top = Math.Max(top, Math.Abs(raw[(y + v + h) % h * w + (x + u + w) % w]) * (u == 0 && v == 0 ? 1 : .8)); if (top > much) g[y * w + x] *= Math.Max(0, 1 - (top - much) / much); }
+        double share = by[g.Length / 4] < .2 * usual ? 0 : Math.Max(0, Math.Min(1, (4.6 - by[g.Length * 9 / 10] / usual) / 1.4)) * Math.Max(0, Math.Min(1, (.075 - usual) / .012));       // much contrast everywhere: a drawing
+        for (int i = 0; i < g.Length; i++) g[i] *= share;
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) { double m = 0; for (int v = -3; v < 4; v++) for (int u = -3; u < 4; u++) { double q = g[(y + v + h) % h * w + (x + u + w) % w]; m += q * q; } e[y * w + x] = Math.Sqrt(m / 49); }
+        strength = e; return g;
+    }
+    static double Wrapped(double[] p, int w, int h, double x, double y)
+    {
+        int X = (int)Math.Floor(x), Y = (int)Math.Floor(y); double u = x - X, v = y - Y; X = ((X % w) + w) % w; Y = ((Y % h) + h) % h; int a = (X + 1) % w, b = (Y + 1) % h;
+        return (p[Y * w + X] * (1 - u) + p[Y * w + a] * u) * (1 - v) + (p[b * w + X] * (1 - u) + p[b * w + a] * u) * v;
+    }
+    static Pic Rough(Pic t, Pic r)
+    {
+        int w = t.W, h = t.H; if (w < 32 || h < 32 || w * h > 65536 || SeeThrough(t) || !(Repeats(t, true) || Repeats(t, false))) return r;
+        int black = 0; for (int i = 0; i < t.P.Length; i += 4) if (t.P[i] + t.P[i + 1] + t.P[i + 2] < 40) black++; if (black > w * h / 20) return r;      // a glow, a reflection, an eye
+        double[] e, g = Grain(t, out e); var sorted = e.OrderBy(x => x).ToArray(); double mean = e.Average(); if (mean < .0025 || sorted[sorted.Length / 5] < mean * .4) return r;      // grain only in places: a picture of something
+        int k = w * h > 16384 ? S : S * 2, W = w * k, H = h * k; var o = new Pic { W = W, H = H, P = new byte[W * H * 4] };
+        var add = new double[W * H]; double[] size = { 1.5, 1.4, 1.2 };
+        for (int oct = 0, m = k / 2; m >= 1; oct++, m /= 2)
+        {
+            int nx = Math.Max(2, (int)Math.Round(W / (20.0 * m))), ny = Math.Max(2, (int)Math.Round(H / (20.0 * m))); var rnd = new Random(oct * 7 + w); var ox = new double[nx * ny]; var oy = new double[nx * ny]; for (int i = 0; i < ox.Length; i++) { ox[i] = rnd.Next(w); oy[i] = rnd.Next(h); }
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++)
+            {
+                double cx = (double)x * nx / W, cy = (double)y * ny / H; int i = (int)cx, j = (int)cy; cx -= i; cy -= j; cx = cx * cx * (3 - 2 * cx); cy = cy * cy * (3 - 2 * cy); double s = 0, n = 0;
+                for (int c = 0; c < 4; c++) { double a = ((c & 1) == 1 ? cx : 1 - cx) * (c > 1 ? cy : 1 - cy); if (a < .001) continue; int q = (j + c / 2) % ny * nx + (i + (c & 1)) % nx; s += a * Wrapped(g, w, h, (double)x / m + ox[q], (double)y / m + oy[q]); n += a * a; }
+                add[y * W + x] += s / Math.Sqrt(n) * size[oct];
+            }
+        }
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++)
+        {
+            double sx = (x + .5) / k - .5, sy = (y + .5) / k - .5, f = 1 + Math.Max(-.22, Math.Min(.22, add[y * W + x])) * Math.Min(1.6, Wrapped(e, w, h, sx, sy) / mean); int d = o.At(x, y); o.P[d + 3] = 255;
+            double rx = (x + .5) * r.W / W - .5, ry = (y + .5) * r.H / H - .5; int X = (int)Math.Floor(rx), Y = (int)Math.Floor(ry); double u = rx - X, v = ry - Y; X = (X + r.W) % r.W; Y = (Y + r.H) % r.H; int X1 = (X + 1) % r.W, Y1 = (Y + 1) % r.H;
+            for (int c = 0; c < 3; c++) { double p = (r.P[r.At(X, Y) + c] * (1 - u) + r.P[r.At(X1, Y) + c] * u) * (1 - v) + (r.P[r.At(X, Y1) + c] * (1 - u) + r.P[r.At(X1, Y1) + c] * u) * v; o.P[d + c] = (byte)Math.Max(0, Math.Min(255, p * f + .5)); }
+        }
+        return o;
     }
 
     // How clear the shapes are around each pixel, 0 to 1
